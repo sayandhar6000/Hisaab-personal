@@ -121,7 +121,7 @@ export function AllocationsView({
 
       {/* Item matrix */}
       <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.08] bg-[#0c1018]">
-        {receipt.items.map((item) => {
+        {receipt.items.map((item, idx) => {
           const alloc = allocations.find((a) => a.item_id === item.id);
           const assignedIds = new Set(alloc?.participant_ids ?? []);
           const unallocated = assignedIds.size === 0;
@@ -132,6 +132,9 @@ export function AllocationsView({
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2.5">
+                    <span className="font-numeric text-[11px] text-slate-500 shrink-0">
+                      #{idx + 1}
+                    </span>
                     <span className="text-sm font-medium text-[#eef1f7] truncate">{item.name}</span>
                     {unallocated && (
                       <span className="text-[11px] text-amber-400 shrink-0">Unassigned</span>

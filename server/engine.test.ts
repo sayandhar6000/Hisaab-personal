@@ -575,3 +575,98 @@ test('17. SQLite database persists users, multi-bill history, long-term who-owes
   assert.equal(snap.history.length, 0);
   assert.equal(snap.balances.length, 0);
 });
+
+test('18. Natural multi-item, item-number, and exclusion chat commands', () => {
+  const exp = createEmptyExpense();
+  exp.receipt = {
+    restaurant: 'Test Cafe',
+    items: Array.from({ length: 8 }, (_, idx) => ({
+      id: `i_${idx + 1}`,
+      name: `Dish ${idx + 1}`,
+      quantity: 1,
+      unit_price: 100,
+      total_price: 100,
+    })),
+    subtotal: 800,
+    tax: 0,
+    service_charge: 0,
+    discount: 0,
+    total: 800,
+    currency: 'INR',
+    uncertain_fields: [],
+    source: 'manual',
+  };
+  exp.participants = [
+    { id: 'p_s', name: 'Sayan', color_index: 0 },
+    { id: 'p_a', name: 'Anirban', color_index: 1 },
+    { id: 'p_r', name: 'Riya', color_index: 2 },
+  ];
+
+  // "sayan eats first 3"
+  const c1 = parseCommandLocally('sayan eats first 3', exp);
+  const r1 = applyActions(exp, c1.actions);
+  for (const id of ['i_1', 'i_2', 'i_3']) {
+    assert.deepEqual(r1.expense.allocations.find((a) => a.item_id === id)?.participant_ids, ['p_s']);
+  }
+
+  // "everything is shared except item 7"
+  const c2 = parseCommandLocally('everything is shared except item 7', r1.expense);
+  const r2 = applyActions(r1.expense, c2.actions);
+  assert.equal(r2.expense.allocations.find((a) => a.item_id === 'i_7'), undefined);
+  assert.equal(r2.expense.allocations.find((a) => a.item_id === 'i_8')?.participant_ids.length, 3);
+
+  // "anirban does not eat item 8"
+  const c3 = parseCommandLocally('anirban does not eat item 8', r2.expense);
+  const r3 = applyActions(r2.expense, c3.actions);
+  assert.deepEqual(r3.expense.allocations.find((a) => a.item_id === 'i_8')?.participant_ids, ['p_s', 'p_r']);
+
+  // "item 7 shared between Sayan and Anirban"
+  const c4 = parseCommandLocally('item 7 shared between Sayan and Anirban', r3.expense);
+  const r4 = applyActions(r3.expense, c4.actions);
+  assert.deepEqual(r4.expense.allocations.find((a) => a.item_id === 'i_7')?.participant_ids, ['p_s', 'p_a']);
+  assert.equal(r4.focus, 'payments');
+});
+
+test('19. Fractional, full, and remainder payment schema & parser', () => {
+  const exp = createEmptyExpense();
+  exp.receipt = {
+    restaurant: 'Test Cafe',
+    items: [{ id: 'i_1', name: 'Dinner', quantity: 1, unit_price: 900, total_price: 900 }],
+    subtotal: 900,
+    tax: 0,
+    service_charge: 0,
+    discount: 0,
+    total: 900,
+    currency: 'INR',
+    uncertain_fields: [],
+    source: 'manual',
+  };
+  exp.participants = [
+    { id: 'p_s', name: 'Sayan', color_index: 0 },
+    { id: 'p_a', name: 'Anirban', color_index: 1 },
+    { id: 'p_r', name: 'Riya', color_index: 2 },
+  ];
+  exp.allocations = [{ item_id: 'i_1', mode: 'equal', participant_ids: ['p_s', 'p_a', 'p_r'] }];
+
+  // "sayan pays half anirban half"
+  const p1 = parseCommandLocally('sayan pays half anirban half', exp);
+  const r1 = applyActions(exp, p1.actions);
+  assert.equal(r1.expense.payments.find((p) => p.participant_id === 'p_s')?.amount, 450);
+  assert.equal(r1.expense.payments.find((p) => p.participant_id === 'p_a')?.amount, 450);
+  assert.equal(r1.focus, 'settlement');
+
+  // "sayan paid full"
+  const p2 = parseCommandLocally('sayan paid full', exp);
+  const r2 = applyActions(exp, p2.actions);
+  assert.equal(r2.expense.payments.length, 1);
+  assert.equal(r2.expense.payments[0].amount, 900);
+  assert.equal(r2.focus, 'settlement');
+
+  // "sayan pays one third, rest equally split among all others"
+  const p3 = parseCommandLocally('sayan pays one third, rest equally split among all others', exp);
+  const r3 = applyActions(exp, p3.actions);
+  assert.equal(r3.expense.payments.find((p) => p.participant_id === 'p_s')?.amount, 300);
+  assert.equal(r3.expense.payments.find((p) => p.participant_id === 'p_a')?.amount, 300);
+  assert.equal(r3.expense.payments.find((p) => p.participant_id === 'p_r')?.amount, 300);
+  assert.equal(r3.focus, 'settlement');
+});

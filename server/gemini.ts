@@ -234,7 +234,8 @@ export async function interpretCommandWithGemini(
     tax: expense.receipt?.tax ?? 0,
     service_charge: expense.receipt?.service_charge ?? 0,
     discount: expense.receipt?.discount ?? 0,
-    items: (expense.receipt?.items ?? []).map((i) => ({
+    items: (expense.receipt?.items ?? []).map((i, idx) => ({
+      number: idx + 1,
       name: i.name,
       quantity: i.quantity,
       total_price: i.total_price,
@@ -265,13 +266,15 @@ Rules:
 2. When a command is ambiguous (e.g. missing participant names, unclear item), emit a single "clarify" action with a short helpful question. Never guess.
 3. For "Add X, Y and Z" use add_participants. If the user says "and I" or "and me", set include_me: true.
 4. For "Pizza was shared by everyone" use allocate_item with all_participants: true and mode: "equal".
-5. For "Neha didn't eat dessert" use allocate_item with participant_names: [] and exclude_names: ["Neha"].
-6. For "Priya had two coffees" use allocate_item with mode: "quantity" and weights if quantity share is specified.
-7. For "Actually Arjun paid 900" set replace_existing: false (updates Arjun's payment entry). Only set replace_existing: true if user explicitly says "only X paid" or "reset payments".
-8. For "Who owes whom?" or "settle" use show_settlement. For "Show Priya's expenses" use show_participant.
-9. For "Priya paid the service charge" use set_charge_override with charge_type: "service_charge".
-10. For receipt corrections like "Actually tax is 90", "Service charge is 50", "Remove the discount" (value: 0), "Subtotal is 1500", "Total is 1650", or "Change restaurant name to Cafe Central", use update_receipt_field. For item price changes like "Burger is 350", use update_item_price.
-11. Keep reply crisp (1-2 short sentences), calm, fintech-grade, no emojis.`,
+5. Items can be referenced by name OR 1-based number ("item 7", "#8"). For "Sayan eats first 3", use allocate_item with item_queries: ["item 1", "item 2", "item 3"] and participant_names: ["Sayan"]. For "Item 7 shared between A and B", use allocate_item with item_query: "item 7" and participant_names: ["A", "B"].
+6. For "Neha didn't eat dessert" or "Anirban does not eat item 8", use allocate_item with participant_names: [] and exclude_names: ["Anirban"].
+7. For "Everything is shared except item 7", use allocate_remaining_equal with exclude_items: ["item 7"] and overwrite_existing: true.
+8. For "Priya had two coffees" use allocate_item with mode: "quantity" and weights if quantity share is specified.
+9. For "Actually Arjun paid 900" set replace_existing: false. Only set replace_existing: true if user explicitly says "only X paid" or "reset payments". For fractional or remainder payments ("Sayan pays half, Anirban half", "Sayan pays one third, rest equally split among all others", "Sayan pays 500, rest split among others"), use set_payment_shares (fraction in 0..1, split_rest_among: "others" or names). For "Sayan paid full" use pay_full_bill.
+10. For "Who owes whom?" or "settle" use show_settlement. For "Show Priya's expenses" use show_participant.
+11. For "Priya paid the service charge" use set_charge_override with charge_type: "service_charge".
+12. For receipt corrections like "Actually tax is 90", "Service charge is 50", "Remove the discount" (value: 0), "Subtotal is 1500", "Total is 1650", or "Change restaurant name to Cafe Central", use update_receipt_field. For item price changes like "Burger is 350", use update_item_price.
+13. Keep reply crisp (1-2 short sentences), calm, fintech-grade, no emojis.`,
       input: `Current Expense State:\n${JSON.stringify(contextSnapshot, null, 2)}\n\nUser Message: ${userMessage}`,
       response_format: {
         type: 'text',
@@ -295,6 +298,7 @@ Rules:
                       'set_payment',
                       'pay_full_bill',
                       'split_payment_equal',
+                      'set_payment_shares',
                       'set_charge_override',
                       'update_receipt_field',
                       'update_item_price',
@@ -311,10 +315,13 @@ Rules:
                   include_me: { type: 'boolean' },
                   name: { type: 'string' },
                   item_query: { type: 'string' },
+                  item_queries: { type: 'array', items: { type: 'string' } },
                   mode: { type: 'string', enum: ['equal', 'shares', 'quantity', 'exact'] },
                   participant_names: { type: 'array', items: { type: 'string' } },
                   all_participants: { type: 'boolean' },
                   exclude_names: { type: 'array', items: { type: 'string' } },
+                  exclude_items: { type: 'array', items: { type: 'string' } },
+                  overwrite_existing: { type: 'boolean' },
                   payments: {
                     type: 'array',
                     items: {
@@ -328,6 +335,19 @@ Rules:
                     },
                   },
                   replace_existing: { type: 'boolean' },
+                  shares: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        name: { type: 'string' },
+                        fraction: { type: 'number' },
+                        amount: { type: 'number' },
+                      },
+                      required: ['name'],
+                    },
+                  },
+                  split_rest_among: { type: 'string' },
                   charge_type: { type: 'string', enum: ['tax', 'service_charge', 'discount'] },
                   field: { type: 'string', enum: ['tax', 'service_charge', 'discount', 'restaurant', 'subtotal', 'total'] },
                   value: { type: 'string' },
@@ -576,14 +596,78 @@ export function parseCommandLocally(
     }
   }
 
-  // Full bill paid
-  const fullPaidMatch = text.match(/([a-zA-Z]+)\s+paid\s+(?:the\s+)?(?:whole|full|entire)\s+bill/i);
+  // Full bill paid: "Neha paid the entire bill" / "Sayan paid full" / "Sayan pays full"
+  const fullPaidMatch = text.match(
+    /([a-zA-Z]+)\s+(?:paid|pays)\s+(?:the\s+)?(?:(?:whole|full|entire)\s+bill|full)\b/i,
+  );
   if (fullPaidMatch) {
     return {
       engine: 'local-demo',
       reply: `Updated payment so ${fullPaidMatch[1]} paid the entire bill.`,
       actions: [{ type: 'pay_full_bill', name: fullPaidMatch[1] }],
     };
+  }
+
+  // Fractional / remainder payments:
+  // e.g. "Sayan pays half Anirban half", "Sayan pays one third, rest equally split among all others", "Sayan pays 500, rest split among others"
+  const parseFractionToken = (raw: string): number | null => {
+    const t = raw.trim().toLowerCase();
+    if (t === 'half' || t === '1/2') return 0.5;
+    if (t === 'one third' || t === 'a third' || t === '1/3') return 1 / 3;
+    if (t === 'two thirds' || t === '2/3') return 2 / 3;
+    if (t === 'one fourth' || t === 'a fourth' || t === 'quarter' || t === 'a quarter' || t === '1/4') return 0.25;
+    if (t === 'three fourths' || t === 'three quarters' || t === '3/4') return 0.75;
+    const pct = t.match(/^(\d+(?:\.\d+)?)\s*%$/);
+    if (pct) return Math.min(1, Math.max(0, Number(pct[1]) / 100));
+    const frac = t.match(/^(\d+)\s*\/\s*(\d+)$/);
+    if (frac && Number(frac[2]) > 0) return Math.min(1, Number(frac[1]) / Number(frac[2]));
+    return null;
+  };
+
+  const hasFractionOrRest =
+    /\b(half|third|fourth|quarter|rest|others|remaining)\b/i.test(lower) || /\d+\s*\/\s*\d+|\d+\s*%/.test(lower);
+
+  if (hasFractionOrRest && /\b(pays?|paid)\b/i.test(lower)) {
+    const hasRestOthers = /\brest\b/i.test(lower);
+    const shareMatches = Array.from(
+      text.matchAll(
+        /([a-zA-Z]+)\s+(?:(?:pays?|paid)\s+)?(half|one\s+third|a\s+third|two\s+thirds|one\s+fourth|a\s+fourth|a?\s*quarter|three\s+fourths|three\s+quarters|\d+\s*\/\s*\d+|\d+(?:\.\d+)?\s*%|(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d{1,2})?)/gi,
+      ),
+    );
+
+    const parsedShares: Array<{ name: string; fraction?: number; amount?: number }> = [];
+    for (const m of shareMatches) {
+      const candidateName = m[1].trim();
+      if (['rest', 'and', 'then', 'remaining', 'everyone', 'all', 'others'].includes(candidateName.toLowerCase())) {
+        continue;
+      }
+      const token = m[2].trim();
+      const frac = parseFractionToken(token);
+      if (frac !== null) {
+        parsedShares.push({ name: candidateName, fraction: frac });
+      } else {
+        const num = Number(token.replace(/[^\d.]/g, ''));
+        if (Number.isFinite(num) && num > 0) {
+          parsedShares.push({ name: candidateName, amount: num });
+        }
+      }
+    }
+
+    if (parsedShares.length > 0) {
+      return {
+        engine: 'local-demo',
+        reply: hasRestOthers
+          ? `Recorded ${parsedShares.map((s) => s.name).join(', ')} payment share and split the rest equally among others.`
+          : `Recorded proportional payments for ${parsedShares.map((s) => s.name).join(', ')}.`,
+        actions: [
+          {
+            type: 'set_payment_shares',
+            shares: parsedShares,
+            ...(hasRestOthers ? { split_rest_among: 'others' as const } : {}),
+          },
+        ],
+      };
+    }
   }
 
   // Split payment (equally) between X and Y
@@ -629,8 +713,98 @@ export function parseCommandLocally(
     };
   }
 
+  // "Everything is shared except item 7"
+  const exceptMatch = text.match(
+    /\b(?:everything|all(?:\s+items?)?)\s+(?:is\s+|are\s+)?(?:shared|split)(?:\s+equally)?\s+except\s+([^.!?]+)/i,
+  );
+  if (exceptMatch) {
+    const excluded = exceptMatch[1]
+      .replace(/\band\b/gi, ',')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return {
+      engine: 'local-demo',
+      reply: `Split all items equally except ${excluded.join(', ')}.`,
+      actions: [
+        {
+          type: 'allocate_remaining_equal',
+          exclude_items: excluded,
+          overwrite_existing: true,
+        },
+      ],
+    };
+  }
+
+  // "Sayan eats first 3" / "Rahul had first 2 items"
+  const firstNMatch = text.match(
+    /^([a-zA-Z]+(?:\s+and\s+[a-zA-Z]+)*)\s+(?:eats?|ate|had|gets?|took)\s+(?:the\s+)?first\s+(\d+)(?:\s+items?)?/i,
+  );
+  if (firstNMatch) {
+    const count = Math.min(50, Math.max(1, Number(firstNMatch[2])));
+    const names = firstNMatch[1]
+      .replace(/\band\b/gi, ',')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const queries = Array.from({ length: count }, (_, i) => `item ${i + 1}`);
+    return {
+      engine: 'local-demo',
+      reply: `Assigned the first ${count} item(s) to ${names.join(', ')}.`,
+      actions: [
+        {
+          type: 'allocate_item',
+          item_queries: queries,
+          mode: 'equal',
+          participant_names: names,
+        },
+      ],
+    };
+  }
+
+  // "item 7 shared between Sayan and Anirban" / "item 7 for A, B"
+  const itemNumSharedMatch = text.match(
+    /\bitem\s*#?(\d+)\s+(?:is\s+)?(?:shared\s+(?:between|among|by|with)|split\s+(?:between|among|by)|for)\s+([^.!?]+)/i,
+  );
+  if (itemNumSharedMatch) {
+    const itemNum = itemNumSharedMatch[1];
+    const targetRaw = itemNumSharedMatch[2].trim();
+    if (/\b(everyone|all|everybody)\b/i.test(targetRaw)) {
+      return {
+        engine: 'local-demo',
+        reply: `Shared item ${itemNum} equally across everyone.`,
+        actions: [
+          {
+            type: 'allocate_item',
+            item_query: `item ${itemNum}`,
+            mode: 'equal',
+            participant_names: [],
+            all_participants: true,
+          },
+        ],
+      };
+    }
+    const names = targetRaw
+      .replace(/\band\b/gi, ',')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return {
+      engine: 'local-demo',
+      reply: `Shared item ${itemNum} between ${names.join(', ')}.`,
+      actions: [
+        {
+          type: 'allocate_item',
+          item_query: `item ${itemNum}`,
+          mode: 'equal',
+          participant_names: names,
+        },
+      ],
+    };
+  }
+
   // Remaining items split equally
-  if (/\bremaining\b/i.test(lower) || /\bsplit\s+(?:it\s+)?equally\b/i.test(lower)) {
+  if (/\bremaining\b/i.test(lower) || /\bsplit\s+(?:it\s+|all(?:\s+items?)?\s+)?equally\b/i.test(lower)) {
     return {
       engine: 'local-demo',
       reply: 'Split remaining items equally across the group.',
@@ -638,12 +812,14 @@ export function parseCommandLocally(
     };
   }
 
-  // Exclusion: "Neha didn't eat dessert"
-  const excludeMatch = text.match(/([a-zA-Z]+)\s+(?:didn't|did not|skipped|no)\s+(?:eat|have|drink|want)\s+(?:the\s+)?([a-zA-Z\s]+)/i);
+  // Exclusion: "Neha didn't eat dessert" or "Anirban does not eat item 8"
+  const excludeMatch = text.match(
+    /([a-zA-Z]+)\s+(?:didn't|did not|does not|doesn't|skipped|no)\s+(?:eat|have|drink|want)\s+(?:the\s+)?([^.!?]+)/i,
+  );
   if (excludeMatch) {
     return {
       engine: 'local-demo',
-      reply: `Removed ${excludeMatch[1]} from ${excludeMatch[2].trim()}.`,
+      reply: `Excluded ${excludeMatch[1]} from ${excludeMatch[2].trim()}.`,
       actions: [
         {
           type: 'allocate_item',
@@ -651,6 +827,30 @@ export function parseCommandLocally(
           mode: 'equal',
           participant_names: [],
           exclude_names: [excludeMatch[1]],
+        },
+      ],
+    };
+  }
+
+  // "Sayan eats item 4"
+  const singleItemNumMatch = text.match(
+    /^([a-zA-Z]+(?:\s+and\s+[a-zA-Z]+)*)\s+(?:eats?|ate|had|gets?)\s+(item\s*#?\d+)/i,
+  );
+  if (singleItemNumMatch) {
+    const names = singleItemNumMatch[1]
+      .replace(/\band\b/gi, ',')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return {
+      engine: 'local-demo',
+      reply: `Assigned ${singleItemNumMatch[2]} to ${names.join(', ')}.`,
+      actions: [
+        {
+          type: 'allocate_item',
+          item_query: singleItemNumMatch[2],
+          mode: 'equal',
+          participant_names: names,
         },
       ],
     };

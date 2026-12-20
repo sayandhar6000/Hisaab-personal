@@ -995,7 +995,7 @@ export default function App() {
                 placeholder={
                   speech.isListening
                     ? 'Listening…'
-                    : 'Say it naturally… e.g. "Add Rahul and Priya"'
+                    : 'Say it naturally… e.g. "Sayan eats first 3" or "Everything shared except item 7"'
                 }
                 className="max-h-28 flex-1 resize-none bg-transparent py-2 text-sm text-[#eef1f7] placeholder:text-slate-500 focus:outline-none"
               />

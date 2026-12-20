@@ -155,7 +155,8 @@ export const StructuredActionSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('allocate_item'),
-    item_query: z.string().min(1).max(160),
+    item_query: z.string().min(1).max(160).optional(),
+    item_queries: z.array(z.string().min(1).max(160)).min(1).max(50).optional(),
     mode: z.enum(['equal', 'shares', 'quantity', 'exact']),
     participant_names: z.array(z.string().min(1).max(80)).max(30),
     all_participants: z.boolean().optional(),
@@ -167,6 +168,8 @@ export const StructuredActionSchema = z.discriminatedUnion('type', [
     type: z.literal('allocate_remaining_equal'),
     participant_names: z.array(z.string().min(1).max(80)).optional(),
     exclude_names: z.array(z.string().min(1).max(80)).optional(),
+    exclude_items: z.array(z.string().min(1).max(160)).optional(),
+    overwrite_existing: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('set_payment'),
@@ -189,6 +192,20 @@ export const StructuredActionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('split_payment_equal'),
     participant_names: z.array(z.string().min(1).max(80)).min(1).max(30),
+  }),
+  z.object({
+    type: z.literal('set_payment_shares'),
+    shares: z
+      .array(
+        z.object({
+          name: z.string().min(1).max(80),
+          fraction: z.number().finite().min(0).max(1).optional(),
+          amount: z.number().finite().min(0).max(10_000_000).optional(),
+        }),
+      )
+      .min(1)
+      .max(30),
+    split_rest_among: z.union([z.literal('others'), z.array(z.string().min(1).max(80))]).optional(),
   }),
   z.object({
     type: z.literal('set_charge_override'),

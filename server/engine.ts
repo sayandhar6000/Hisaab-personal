@@ -89,6 +89,16 @@ export function findItemByQuery(
 ) {
   const clean = query.trim().toLowerCase();
   if (!clean) return null;
+
+  // Support 1-based item index references: "item 7", "#7", "7"
+  const idxMatch = clean.match(/^(?:item\s*#?\s*|#)?(\d+)$/i);
+  if (idxMatch) {
+    const idx = Number(idxMatch[1]) - 1;
+    if (idx >= 0 && idx < items.length) {
+      return items[idx];
+    }
+  }
+
   const exact = items.find((i) => i.name.toLowerCase() === clean || i.id.toLowerCase() === clean);
   if (exact) return exact;
   const contains = items.find((i) => i.name.toLowerCase().includes(clean));
@@ -709,98 +719,114 @@ export function applyActions(
           clarification_question = 'Who is sharing this bill? Add participant names first.';
           break;
         }
-        const item = findItemByQuery(state.receipt.items, action.item_query);
-        if (!item) {
+        const queries =
+          action.item_queries && action.item_queries.length > 0
+            ? action.item_queries
+            : action.item_query
+              ? [action.item_query]
+              : [];
+        const matchedItems = queries
+          .map((q) => findItemByQuery(state.receipt!.items, q))
+          .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+        if (matchedItems.length === 0) {
           needs_clarification = true;
-          clarification_question = `I couldn't match "${action.item_query}" on the receipt. Available items: ${state.receipt.items.map((i) => i.name).join(', ')}.`;
+          clarification_question = `I couldn't match "${queries.join(', ')}" on the receipt. Available items: ${state.receipt.items.map((i, idx) => `${idx + 1}. ${i.name}`).join(', ')}.`;
           break;
         }
 
-        let targetIds: string[] = [];
-        if (action.all_participants) {
-          targetIds = state.participants.map((p) => p.id);
-        } else if (action.exclude_names && action.exclude_names.length > 0 && action.participant_names.length === 0) {
-          // "Neha didn't eat dessert" -> everyone except excluded
-          const excluded = new Set(
-            action.exclude_names
-              .map((n) => findParticipantByName(state.participants, n)?.id)
-              .filter(Boolean) as string[],
-          );
-          const existingAlloc = state.allocations.find((a) => a.item_id === item.id);
-          const baseIds =
-            existingAlloc && existingAlloc.participant_ids.length > 0
-              ? existingAlloc.participant_ids
-              : state.participants.map((p) => p.id);
-          targetIds = baseIds.filter((id) => !excluded.has(id));
-        } else {
-          const unknownNames: string[] = [];
-          for (const rawName of action.participant_names) {
-            const p = findParticipantByName(state.participants, rawName);
-            if (p) targetIds.push(p.id);
-            else unknownNames.push(rawName);
-          }
-          if (unknownNames.length > 0 && targetIds.length === 0) {
-            needs_clarification = true;
-            clarification_question = `I don't see ${unknownNames.join(', ')} in the group yet. Should I add them?`;
-            break;
-          }
-          if (action.exclude_names && action.exclude_names.length > 0) {
+        const prevUnallocated = countUnallocatedItems(state);
+        let allocatedCount = 0;
+
+        for (const item of matchedItems) {
+          let targetIds: string[] = [];
+          if (action.all_participants) {
+            targetIds = state.participants.map((p) => p.id);
+          } else if (action.exclude_names && action.exclude_names.length > 0 && action.participant_names.length === 0) {
             const excluded = new Set(
               action.exclude_names
                 .map((n) => findParticipantByName(state.participants, n)?.id)
                 .filter(Boolean) as string[],
             );
-            targetIds = targetIds.filter((id) => !excluded.has(id));
+            const existingAlloc = state.allocations.find((a) => a.item_id === item.id);
+            const baseIds =
+              existingAlloc && existingAlloc.participant_ids.length > 0
+                ? existingAlloc.participant_ids
+                : state.participants.map((p) => p.id);
+            targetIds = baseIds.filter((id) => !excluded.has(id));
+          } else {
+            const unknownNames: string[] = [];
+            for (const rawName of action.participant_names) {
+              const p = findParticipantByName(state.participants, rawName);
+              if (p) targetIds.push(p.id);
+              else unknownNames.push(rawName);
+            }
+            if (unknownNames.length > 0 && targetIds.length === 0) {
+              needs_clarification = true;
+              clarification_question = `I don't see ${unknownNames.join(', ')} in the group yet. Should I add them?`;
+              break;
+            }
+            if (action.exclude_names && action.exclude_names.length > 0) {
+              const excluded = new Set(
+                action.exclude_names
+                  .map((n) => findParticipantByName(state.participants, n)?.id)
+                  .filter(Boolean) as string[],
+              );
+              targetIds = targetIds.filter((id) => !excluded.has(id));
+            }
           }
-        }
 
-        targetIds = Array.from(new Set(targetIds));
-        if (targetIds.length === 0) {
-          needs_clarification = true;
-          clarification_question = `Who should share "${item.name}"?`;
-          break;
-        }
-
-        ensureUndoSaved();
-        let weightsById: Record<string, number> | undefined;
-        if (action.weights) {
-          weightsById = {};
-          for (const [rawName, val] of Object.entries(action.weights)) {
-            const p = findParticipantByName(state.participants, rawName);
-            if (p) weightsById[p.id] = val;
+          targetIds = Array.from(new Set(targetIds));
+          if (targetIds.length === 0) {
+            needs_clarification = true;
+            clarification_question = `Who should share "${item.name}"?`;
+            break;
           }
-        }
 
-        let exactById: Record<string, number> | undefined;
-        if (action.exact_amounts) {
-          exactById = {};
-          for (const [rawName, val] of Object.entries(action.exact_amounts)) {
-            const p = findParticipantByName(state.participants, rawName);
-            if (p) exactById[p.id] = val;
+          ensureUndoSaved();
+          let weightsById: Record<string, number> | undefined;
+          if (action.weights) {
+            weightsById = {};
+            for (const [rawName, val] of Object.entries(action.weights)) {
+              const p = findParticipantByName(state.participants, rawName);
+              if (p) weightsById[p.id] = val;
+            }
           }
+
+          let exactById: Record<string, number> | undefined;
+          if (action.exact_amounts) {
+            exactById = {};
+            for (const [rawName, val] of Object.entries(action.exact_amounts)) {
+              const p = findParticipantByName(state.participants, rawName);
+              if (p) exactById[p.id] = val;
+            }
+          }
+
+          const newAlloc: ItemAllocation = {
+            item_id: item.id,
+            mode: action.mode,
+            participant_ids: targetIds,
+            weights: weightsById,
+            exact_amounts: exactById,
+          };
+
+          const idx = state.allocations.findIndex((a) => a.item_id === item.id);
+          if (idx >= 0) {
+            state.allocations[idx] = newAlloc;
+          } else {
+            state.allocations.push(newAlloc);
+          }
+
+          allocatedCount += 1;
+          const names = targetIds
+            .map((id) => state.participants.find((p) => p.id === id)?.name ?? id)
+            .join(', ');
+          summary.push(`${item.name} → ${names} (${action.mode})`);
         }
 
-        const newAlloc: ItemAllocation = {
-          item_id: item.id,
-          mode: action.mode,
-          participant_ids: targetIds,
-          weights: weightsById,
-          exact_amounts: exactById,
-        };
-
-        const prevUnallocated = countUnallocatedItems(state);
-        const idx = state.allocations.findIndex((a) => a.item_id === item.id);
-        if (idx >= 0) {
-          state.allocations[idx] = newAlloc;
-        } else {
-          state.allocations.push(newAlloc);
+        if (allocatedCount > 0) {
+          focus = resolveAllocationFocus(prevUnallocated, state, false);
         }
-
-        const names = targetIds
-          .map((id) => state.participants.find((p) => p.id === id)?.name ?? id)
-          .join(', ');
-        summary.push(`${item.name} → ${names} (${action.mode})`);
-        focus = resolveAllocationFocus(prevUnallocated, state, false);
         break;
       }
 
@@ -840,11 +866,19 @@ export function applyActions(
 
         const prevUnallocated = countUnallocatedItems(state);
         ensureUndoSaved();
+        const excludedItemIds = new Set(
+          (action.exclude_items ?? [])
+            .map((q) => findItemByQuery(state.receipt!.items, q)?.id)
+            .filter(Boolean) as string[],
+        );
         const allocatedIds = new Set(
           state.allocations.filter((a) => a.participant_ids.length > 0).map((a) => a.item_id),
         );
-        const remaining = state.receipt.items.filter((i) => !allocatedIds.has(i.id));
-        const targets = remaining.length > 0 ? remaining : state.receipt.items;
+        const baseItems = state.receipt.items.filter((i) => !excludedItemIds.has(i.id));
+        const remaining = action.overwrite_existing
+          ? baseItems
+          : baseItems.filter((i) => !allocatedIds.has(i.id));
+        const targets = remaining.length > 0 ? remaining : baseItems;
         for (const item of targets) {
           const existingIdx = state.allocations.findIndex((a) => a.item_id === item.id);
           const alloc: ItemAllocation = {
@@ -856,11 +890,13 @@ export function applyActions(
           else state.allocations.push(alloc);
         }
         summary.push(
-          remaining.length > 0
-            ? `Split ${remaining.length} remaining item(s) equally`
-            : `Split all ${targets.length} item(s) equally`,
+          excludedItemIds.size > 0
+            ? `Split ${targets.length} item(s) equally (excluding ${excludedItemIds.size})`
+            : remaining.length > 0
+              ? `Split ${remaining.length} remaining item(s) equally`
+              : `Split all ${targets.length} item(s) equally`,
         );
-        focus = resolveAllocationFocus(prevUnallocated, state, true);
+        focus = resolveAllocationFocus(prevUnallocated, state, excludedItemIds.size === 0);
         break;
       }
 
@@ -962,6 +998,130 @@ export function applyActions(
         summary.push(
           `Split ${formatMinorINR(totalMinor)} payment across ${ids
             .map((id) => state.participants.find((p) => p.id === id)?.name)
+            .join(', ')}`,
+        );
+        focus = resolvePaymentFocus(state);
+        break;
+      }
+
+      case 'set_payment_shares': {
+        if (!state.receipt) {
+          needs_clarification = true;
+          clarification_question = 'Add a receipt first so I know the bill total.';
+          break;
+        }
+        if (state.participants.length === 0) {
+          needs_clarification = true;
+          clarification_question = 'Add participants first so I know who paid.';
+          break;
+        }
+
+        const totalMinor = toMinorUnits(state.receipt.total);
+        const resolvedShares: Array<{ participant: Participant; minor: bigint }> = [];
+        const usedIds = new Set<string>();
+
+        // Check if all shares are fractional so we can allocate proportionally to exact paise
+        const allFractional = action.shares.every(
+          (s) => s.fraction !== undefined && s.amount === undefined,
+        );
+        const fractionSum = action.shares.reduce((acc, s) => acc + (s.fraction ?? 0), 0);
+
+        let missingName: string | null = null;
+        const resolvedParticipants: Participant[] = [];
+        for (const s of action.shares) {
+          const p = findParticipantByName(state.participants, s.name);
+          if (!p) {
+            missingName = s.name;
+            break;
+          }
+          resolvedParticipants.push(p);
+          usedIds.add(p.id);
+        }
+
+        if (missingName) {
+          needs_clarification = true;
+          clarification_question = `I couldn't find "${missingName}" among participants.`;
+          break;
+        }
+
+        if (allFractional) {
+          const singleUnitFrac =
+            action.shares.length === 1 &&
+            action.shares[0].fraction !== undefined &&
+            action.shares[0].fraction > 0 &&
+            Math.abs(1 / action.shares[0].fraction - Math.round(1 / action.shares[0].fraction)) < 1e-5
+              ? Math.round(1 / action.shares[0].fraction)
+              : null;
+
+          if (singleUnitFrac && singleUnitFrac >= 1) {
+            const part = splitEqualMinor(totalMinor, singleUnitFrac)[0];
+            resolvedShares.push({ participant: resolvedParticipants[0], minor: part });
+          } else {
+            const weights = action.shares.map((s) => s.fraction ?? 0);
+            const hasRest = Boolean(action.split_rest_among) && fractionSum < 0.999;
+            const fullWeights = hasRest ? [...weights, Math.max(0, 1 - fractionSum)] : weights;
+            const scaledWeights = fullWeights.map((w) => BigInt(Math.max(0, Math.round(w * 1_000_000))));
+            const allocated = allocateProportionalMinor(totalMinor, scaledWeights);
+            resolvedParticipants.forEach((p, i) => {
+              resolvedShares.push({ participant: p, minor: allocated[i] });
+            });
+          }
+        } else {
+          for (let i = 0; i < action.shares.length; i += 1) {
+            const s = action.shares[i];
+            const p = resolvedParticipants[i];
+            let minor = 0n;
+            if (s.amount !== undefined) {
+              minor = toMinorUnits(s.amount);
+            } else if (s.fraction !== undefined) {
+              minor = allocateProportionalMinor(
+                totalMinor,
+                toWeightUnits([s.fraction, Math.max(0, 1 - s.fraction)]),
+              )[0];
+            }
+            resolvedShares.push({ participant: p, minor });
+          }
+        }
+
+        const assignedMinor = sumMinor(resolvedShares.map((r) => r.minor));
+        const restIds: string[] =
+          action.split_rest_among === 'others'
+            ? state.participants.filter((p) => !usedIds.has(p.id)).map((p) => p.id)
+            : Array.isArray(action.split_rest_among)
+              ? (action.split_rest_among
+                  .map((n) => findParticipantByName(state.participants, n)?.id)
+                  .filter(Boolean) as string[])
+              : [];
+
+        ensureUndoSaved();
+        const nextPayments: PaymentEntry[] = resolvedShares.map((r) => ({
+          id: slugId('pay', r.participant.name),
+          participant_id: r.participant.id,
+          amount: fromMinorUnits(r.minor),
+          note: 'Proportional payment',
+        }));
+
+        if (restIds.length > 0) {
+          const remainingMinor = totalMinor > assignedMinor ? totalMinor - assignedMinor : 0n;
+          const restParts = splitEqualMinor(remainingMinor, restIds.length);
+          restIds.forEach((id, i) => {
+            const p = state.participants.find((x) => x.id === id)!;
+            nextPayments.push({
+              id: slugId('pay', p.name),
+              participant_id: id,
+              amount: fromMinorUnits(restParts[i]),
+              note: 'Equal split of remainder',
+            });
+          });
+        }
+
+        state.payments = nextPayments;
+        summary.push(
+          `Updated payments: ${nextPayments
+            .map((pay) => {
+              const name = state.participants.find((p) => p.id === pay.participant_id)?.name ?? pay.participant_id;
+              return `${name} ${formatMinorINR(toMinorUnits(pay.amount))}`;
+            })
             .join(', ')}`,
         );
         focus = resolvePaymentFocus(state);

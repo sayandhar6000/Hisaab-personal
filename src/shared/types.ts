@@ -174,7 +174,8 @@ export type StructuredCommandAction =
     }
   | {
       type: 'allocate_item';
-      item_query: string;
+      item_query?: string;
+      item_queries?: string[];
       mode: AllocationMode;
       participant_names: string[];
       all_participants?: boolean;
@@ -186,6 +187,8 @@ export type StructuredCommandAction =
       type: 'allocate_remaining_equal';
       participant_names?: string[];
       exclude_names?: string[];
+      exclude_items?: string[];
+      overwrite_existing?: boolean;
     }
   | {
       type: 'set_payment';
@@ -199,6 +202,11 @@ export type StructuredCommandAction =
   | {
       type: 'split_payment_equal';
       participant_names: string[];
+    }
+  | {
+      type: 'set_payment_shares';
+      shares: Array<{ name: string; fraction?: number; amount?: number }>;
+      split_rest_among?: 'others' | string[];
     }
   | {
       type: 'set_charge_override';
