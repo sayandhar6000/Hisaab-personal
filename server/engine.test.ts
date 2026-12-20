@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDemoExpense, createEmptyExpense } from './demo.ts';
+import {
+  clearLedgerData,
+  computeLongTermBalances,
+  deleteHistoryEntry,
+  getLedgerSnapshot,
+  getStoredExpense,
+  recordExpenseToLedger,
+  resetDbForTests,
+  saveStoredExpense,
+  settleLongTermPair,
+  upsertUsersFromParticipants,
+} from './db.ts';
 import { applyActions, calculateExpense, optimizeSettlement } from './engine.ts';
 import { parseCommandLocally } from './gemini.ts';
 
@@ -475,4 +487,91 @@ test('16. Voice-style natural participant command strips trailing clause cleanly
     res2.expense.participants.map((p) => p.name),
     ['Arjun', 'Neha', 'You'],
   );
+});
+
+test('17. SQLite database persists users, multi-bill history, long-term who-owes-who, and clearing', () => {
+  resetDbForTests(':memory:');
+
+  // 1. Expense persistence & user deduplication
+  const demo = createDemoExpense('exp_db_1');
+  saveStoredExpense(demo);
+  const loaded = getStoredExpense('exp_db_1');
+  assert.equal(loaded?.title, 'Cafe Central');
+
+  upsertUsersFromParticipants(demo.participants);
+  upsertUsersFromParticipants([{ id: 'dup', name: 'rahul', color_index: 2 }]);
+  let snap = getLedgerSnapshot();
+  assert.equal(snap.users.length, 4);
+
+  // 2. Record first bill
+  const calc1 = calculateExpense(demo);
+  const settle1 = optimizeSettlement(calc1);
+  const hist1 = recordExpenseToLedger(demo, calc1, settle1);
+  assert.equal(hist1.bill_total, 1650);
+
+  // 3. Record second bill where Rahul owes Priya ₹75
+  const bill2 = createEmptyExpense('exp_db_2');
+  bill2.title = 'Coffee Run';
+  bill2.receipt = {
+    restaurant: 'Coffee Run',
+    items: [{ id: 'i1', name: 'Latte', quantity: 1, unit_price: 150, total_price: 150 }],
+    subtotal: 150,
+    tax: 0,
+    service_charge: 0,
+    discount: 0,
+    total: 150,
+    currency: 'INR',
+    uncertain_fields: [],
+    source: 'manual',
+  };
+  bill2.participants = [
+    { id: 'p_r', name: 'Rahul', color_index: 0 },
+    { id: 'p_p', name: 'Priya', color_index: 1 },
+  ];
+  bill2.allocations = [{ item_id: 'i1', mode: 'equal', participant_ids: ['p_r', 'p_p'] }];
+  bill2.payments = [{ id: 'pay_p', participant_id: 'p_p', amount: 150 }];
+
+  const calc2 = calculateExpense(bill2);
+  const settle2 = optimizeSettlement(calc2);
+  recordExpenseToLedger(bill2, calc2, settle2);
+
+  // Simplified long-term balance: Priya -> Rahul netted from 375 - 75 = 300
+  const debts = computeLongTermBalances();
+  const priyaToRahul = debts.find((d) => d.from_name === 'Priya' && d.to_name === 'Rahul');
+  assert.equal(priyaToRahul?.amount, 300);
+
+  // 4. Mark pair settled -> removes that debt & records settlement in history
+  settleLongTermPair({
+    from_user_id: priyaToRahul!.from_user_id,
+    to_user_id: priyaToRahul!.to_user_id,
+    currency: 'INR',
+    amount: priyaToRahul!.amount,
+  });
+  const afterSettle = computeLongTermBalances();
+  assert.equal(
+    afterSettle.find((d) => d.from_name === 'Priya' && d.to_name === 'Rahul'),
+    undefined,
+  );
+
+  snap = getLedgerSnapshot();
+  assert.equal(snap.history.length, 3); // 2 bills + 1 settlement
+
+  // 5. Delete a single history entry
+  assert.equal(deleteHistoryEntry(hist1.id), true);
+  assert.equal(getLedgerSnapshot().history.length, 2);
+
+  // 6. Clear balances, history, and all stored data
+  clearLedgerData('balances');
+  assert.equal(computeLongTermBalances().length, 0);
+  assert.equal(getLedgerSnapshot().history.length, 2);
+
+  clearLedgerData('history');
+  assert.equal(getLedgerSnapshot().history.length, 0);
+  assert.equal(getLedgerSnapshot().users.length, 4);
+
+  clearLedgerData('all');
+  snap = getLedgerSnapshot();
+  assert.equal(snap.users.length, 0);
+  assert.equal(snap.history.length, 0);
+  assert.equal(snap.balances.length, 0);
 });

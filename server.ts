@@ -31,9 +31,19 @@ import {
   CalculateRequestSchema,
   CommandRequestSchema,
   CreateExpenseRequestSchema,
+  LedgerClearSchema,
+  LedgerSettlePairSchema,
   PaymentsRequestSchema,
   ReceiptUpdateRequestSchema,
 } from './server/schemas.ts';
+import {
+  clearLedgerData,
+  deleteHistoryEntry,
+  getLedgerSnapshot,
+  recordExpenseToLedger,
+  settleLongTermPair,
+  upsertUsersFromParticipants,
+} from './server/db.ts';
 import { getExpense, saveExpense } from './server/store.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -73,6 +83,9 @@ function buildEnvelope(
   extra?: Partial<Pick<ExpenseApiResponse, 'engine' | 'notice'>>,
 ): ExpenseApiResponse {
   saveExpense(expense);
+  if (expense.participants.length > 0) {
+    upsertUsersFromParticipants(expense.participants);
+  }
   const calculation = calculateExpense(expense);
   const settlement = calculation.is_ready_to_settle ? optimizeSettlement(calculation) : null;
   return {
@@ -426,6 +439,64 @@ async function startServer() {
     }
     const settlement = optimizeSettlement(calculation);
     res.json({ calculation, settlement });
+  });
+
+  // 10. Long-term ledger: users, payment history, and who owes who
+  app.get('/api/ledger', (_req: Request, res: Response) => {
+    res.json(getLedgerSnapshot());
+  });
+
+  // 11. Record a reconciled expense to long-term payment history & balances
+  app.post('/api/ledger/record', (req: Request, res: Response) => {
+    const parsed = CalculateRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid ledger record request.' });
+      return;
+    }
+    const current = resolveExpense(parsed.data.expense_id, parsed.data.expense);
+    const calculation = calculateExpense(current);
+    if (!calculation.is_ready_to_settle) {
+      res.status(422).json({
+        error: 'Expense must be reconciled before saving to the long-term ledger.',
+        validation_errors: calculation.validation_errors,
+      });
+      return;
+    }
+    const settlement = optimizeSettlement(calculation);
+    const entry = recordExpenseToLedger(current, calculation, settlement);
+    res.json({ entry, ledger: getLedgerSnapshot() });
+  });
+
+  // 12. Settle / clear a specific long-term debt pair
+  app.post('/api/ledger/settle-pair', (req: Request, res: Response) => {
+    const parsed = LedgerSettlePairSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid settlement pair payload.' });
+      return;
+    }
+    const entry = settleLongTermPair(parsed.data);
+    res.json({ entry, ledger: getLedgerSnapshot() });
+  });
+
+  // 13. Delete a single payment history entry
+  app.delete('/api/ledger/history/:id', (req: Request, res: Response) => {
+    const deleted = deleteHistoryEntry(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: 'History entry not found.' });
+      return;
+    }
+    res.json({ ledger: getLedgerSnapshot() });
+  });
+
+  // 14. Clear long-term balances, history, or all stored users & history
+  app.post('/api/ledger/clear', (req: Request, res: Response) => {
+    const parsed = LedgerClearSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid clear scope.' });
+      return;
+    }
+    clearLedgerData(parsed.data.scope);
+    res.json({ ledger: getLedgerSnapshot() });
   });
 
   // Global error handler for multer / body parser errors

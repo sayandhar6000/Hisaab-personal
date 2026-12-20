@@ -126,6 +126,17 @@ export const CalculateRequestSchema = z.object({
   expense: ExpenseStateSchema.optional(),
 });
 
+export const LedgerSettlePairSchema = z.object({
+  from_user_id: z.string().min(1).max(120),
+  to_user_id: z.string().min(1).max(120),
+  currency: CurrencySchema,
+  amount: z.number().finite().positive().max(10_000_000),
+});
+
+export const LedgerClearSchema = z.object({
+  scope: z.enum(['balances', 'history', 'all']),
+});
+
 export const ReceiptUpdateRequestSchema = z.object({
   expense_id: z.string().min(1).max(120).optional(),
   expense: ExpenseStateSchema.optional(),

@@ -8,6 +8,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowRight,
   ArrowUp,
+  BookOpen,
   Check,
   Loader2,
   Mic,
@@ -26,6 +27,8 @@ import type {
   ExpenseState,
   HealthApiResponse,
   ItemAllocation,
+  LedgerResponse,
+  LongTermDebt,
   PaymentEntry,
   ReceiptData,
   SettlementPlan,
@@ -33,6 +36,7 @@ import type {
 } from './shared/types.ts';
 import { AllocationsView } from './components/AllocationsView.tsx';
 import { HisaabLogo } from './components/HisaabLogo.tsx';
+import { LedgerDrawer } from './components/LedgerDrawer.tsx';
 import { ParticipantsView } from './components/ParticipantsView.tsx';
 import { PaymentsView } from './components/PaymentsView.tsx';
 import { ReceiptView } from './components/ReceiptView.tsx';
@@ -71,6 +75,9 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [ledger, setLedger] = useState<LedgerResponse>({ users: [], history: [], balances: [] });
+  const [ledgerOpen, setLedgerOpen] = useState(false);
+  const [isLedgerBusy, setIsLedgerBusy] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -109,6 +116,18 @@ export default function App() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const refreshLedger = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ledger');
+      if (res.ok) {
+        const data = (await res.json()) as LedgerResponse;
+        setLedger(data);
+      }
+    } catch {
+      // Non-blocking background refresh
+    }
+  }, []);
+
   const applyEnvelope = useCallback(
     (data: ExpenseApiResponse, syncFocus = true) => {
       setExpense(data.expense);
@@ -125,8 +144,11 @@ export default function App() {
       } catch {
         // Ignore quota errors for large base64 preview images
       }
+      if (data.expense.participants.length > 0) {
+        void refreshLedger();
+      }
     },
-    [],
+    [refreshLedger],
   );
 
   // Boot: check health + create initial workspace (or restore previous local session)
@@ -195,10 +217,11 @@ export default function App() {
       }
     };
     init();
+    void refreshLedger();
     return () => {
       cancelled = true;
     };
-  }, [applyEnvelope, pushToast]);
+  }, [applyEnvelope, pushToast, refreshLedger]);
 
   // Smooth auto-scroll chat stream
   useEffect(() => {
@@ -462,6 +485,93 @@ export default function App() {
     pushToast('Settlement summary copied to clipboard.', 'success');
   };
 
+  const handleRecordToLedger = async () => {
+    if (!expense || isLedgerBusy) return;
+    setIsLedgerBusy(true);
+    try {
+      const res = await fetch('/api/ledger/record', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expense_id: expense.id, expense }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || 'Could not save to ledger.');
+      setLedger(json.ledger as LedgerResponse);
+      pushToast('Saved to long-term ledger.', 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to save to ledger.', 'error');
+    } finally {
+      setIsLedgerBusy(false);
+    }
+  };
+
+  const handleSettlePair = async (debt: LongTermDebt) => {
+    setIsLedgerBusy(true);
+    try {
+      const res = await fetch('/api/ledger/settle-pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          from_user_id: debt.from_user_id,
+          to_user_id: debt.to_user_id,
+          currency: debt.currency,
+          amount: debt.amount,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || 'Could not mark settled.');
+      setLedger(json.ledger as LedgerResponse);
+      pushToast(`Marked ${debt.from_name} → ${debt.to_name} settled.`, 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to mark settled.', 'error');
+    } finally {
+      setIsLedgerBusy(false);
+    }
+  };
+
+  const handleDeleteHistory = async (historyId: string) => {
+    setIsLedgerBusy(true);
+    try {
+      const res = await fetch(`/api/ledger/history/${encodeURIComponent(historyId)}`, {
+        method: 'DELETE',
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || 'Could not delete history entry.');
+      setLedger(json.ledger as LedgerResponse);
+      pushToast('Removed from payment history.', 'info');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Delete failed.', 'error');
+    } finally {
+      setIsLedgerBusy(false);
+    }
+  };
+
+  const handleClearLedger = async (scope: 'balances' | 'history' | 'all') => {
+    setIsLedgerBusy(true);
+    try {
+      const res = await fetch('/api/ledger/clear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || 'Could not clear ledger.');
+      setLedger(json.ledger as LedgerResponse);
+      pushToast(
+        scope === 'balances'
+          ? 'Cleared long-term balances.'
+          : scope === 'history'
+            ? 'Cleared payment history and balances.'
+            : 'Cleared all saved users, history, and balances.',
+        'info',
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Clear failed.', 'error');
+    } finally {
+      setIsLedgerBusy(false);
+    }
+  };
+
   const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     dragDepthRef.current += 1;
@@ -654,7 +764,24 @@ export default function App() {
           )}
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setLedgerOpen(true);
+              void refreshLedger();
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#111622] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#192132] transition-colors whitespace-nowrap shrink-0"
+          >
+            <BookOpen className="h-3.5 w-3.5 text-[#8b7cff]" />
+            <span>Ledger</span>
+            {ledger.balances.length > 0 && (
+              <span className="font-numeric text-[10px] text-amber-400">
+                {ledger.balances.length}
+              </span>
+            )}
+          </button>
+
           <button
             type="button"
             disabled={isSending || isScanning}
@@ -1076,6 +1203,9 @@ export default function App() {
                       settlement={settlement}
                       onJumpToView={setActiveView}
                       onCopySummary={handleCopySummary}
+                      onRecordToLedger={handleRecordToLedger}
+                      isRecordedInLedger={ledger.history.some((h) => h.expense_id === expense.id)}
+                      isBusy={isLedgerBusy}
                     />
                   )}
                 </motion.div>
@@ -1084,6 +1214,21 @@ export default function App() {
           </div>
         </main>
       </div>
+
+      <LedgerDrawer
+        open={ledgerOpen}
+        onClose={() => setLedgerOpen(false)}
+        ledger={ledger}
+        isBusy={isLedgerBusy || isSending}
+        canQuickAddUsers={Boolean(expense)}
+        onSettlePair={handleSettlePair}
+        onDeleteHistory={handleDeleteHistory}
+        onClearScope={handleClearLedger}
+        onQuickAddUser={async (name) => {
+          setLedgerOpen(false);
+          await onAddParticipants(name);
+        }}
+      />
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>

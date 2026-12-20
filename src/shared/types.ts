@@ -262,3 +262,46 @@ export interface HealthApiResponse {
   model: string;
   currency_default: CurrencyCode;
 }
+
+export interface StoredUser {
+  id: string;
+  name: string;
+  color_index: number;
+  is_me: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PaymentHistoryEntry {
+  id: string;
+  expense_id: string;
+  title: string;
+  currency: CurrencyCode;
+  bill_total: number;
+  kind: 'expense' | 'settlement';
+  payments: Array<{ user_id: string; name: string; amount: number; note?: string }>;
+  transfers: Array<{
+    from_user_id: string;
+    from_name: string;
+    to_user_id: string;
+    to_name: string;
+    amount: number;
+  }>;
+  recorded_at: string;
+}
+
+export interface LongTermDebt {
+  id: string;
+  from_user_id: string;
+  from_name: string;
+  to_user_id: string;
+  to_name: string;
+  currency: CurrencyCode;
+  amount: number;
+}
+
+export interface LedgerResponse {
+  users: StoredUser[];
+  history: PaymentHistoryEntry[];
+  balances: LongTermDebt[];
+}

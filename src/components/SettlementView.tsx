@@ -1,5 +1,5 @@
 import { motion } from 'framer-motion';
-import { AlertTriangle, ArrowRight, Check, CheckCircle2, Copy } from 'lucide-react';
+import { AlertTriangle, ArrowRight, BookOpen, Check, CheckCircle2, Copy } from 'lucide-react';
 import { useState } from 'react';
 import type {
   CalculationResult,
@@ -15,6 +15,9 @@ interface SettlementViewProps {
   settlement: SettlementPlan | null;
   onJumpToView: (view: WorkspaceFocus) => void;
   onCopySummary: (text: string) => void;
+  onRecordToLedger?: () => Promise<void>;
+  isRecordedInLedger?: boolean;
+  isBusy?: boolean;
 }
 
 export function SettlementView({
@@ -23,6 +26,9 @@ export function SettlementView({
   settlement,
   onJumpToView,
   onCopySummary,
+  onRecordToLedger,
+  isRecordedInLedger,
+  isBusy,
 }: SettlementViewProps) {
   const [copied, setCopied] = useState(false);
 
@@ -116,20 +122,42 @@ export function SettlementView({
           </p>
         </div>
 
-        {settlement.transfer_count > 0 && (
-          <button
-            type="button"
-            onClick={handleCopy}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#111622] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-[#192031] transition-colors whitespace-nowrap shrink-0"
-          >
-            {copied ? (
-              <Check className="h-3.5 w-3.5 text-emerald-400" />
-            ) : (
-              <Copy className="h-3.5 w-3.5" />
-            )}
-            {copied ? 'Copied' : 'Copy summary'}
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onRecordToLedger && (
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void onRecordToLedger()}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                isRecordedInLedger
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/15'
+                  : 'border-[#7c6cf6]/50 bg-[#7c6cf6]/15 text-[#d4cdff] hover:bg-[#7c6cf6]/25'
+              }`}
+            >
+              {isRecordedInLedger ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <BookOpen className="h-3.5 w-3.5" />
+              )}
+              {isRecordedInLedger ? 'Saved to ledger' : 'Save to ledger'}
+            </button>
+          )}
+
+          {settlement.transfer_count > 0 && (
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#111622] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-[#192031] transition-colors whitespace-nowrap shrink-0"
+            >
+              {copied ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              {copied ? 'Copied' : 'Copy summary'}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Compact metric row */}
