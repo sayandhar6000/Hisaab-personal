@@ -254,11 +254,12 @@ export async function interpretCommandWithGemini(
   };
 
   const ai = getGeminiClient();
-  const interaction = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    store: false,
-    generation_config: { thinking_level: 'low' },
-    system_instruction: `You are HISAAB's structured command interpreter. Convert the user's message into validated JSON actions.
+  try {
+    const interaction = await ai.interactions.create({
+      model: GEMINI_MODEL,
+      store: false,
+      generation_config: { thinking_level: 'low' },
+      system_instruction: `You are HISAAB's structured command interpreter. Convert the user's message into validated JSON actions.
 Rules:
 1. NEVER calculate splits, tax, balances, or settlements yourself — emit structured actions only.
 2. When a command is ambiguous (e.g. missing participant names, unclear item), emit a single "clarify" action with a short helpful question. Never guess.
@@ -271,120 +272,125 @@ Rules:
 9. For "Priya paid the service charge" use set_charge_override with charge_type: "service_charge".
 10. For receipt corrections like "Actually tax is 90", "Service charge is 50", "Remove the discount" (value: 0), "Subtotal is 1500", "Total is 1650", or "Change restaurant name to Cafe Central", use update_receipt_field. For item price changes like "Burger is 350", use update_item_price.
 11. Keep reply crisp (1-2 short sentences), calm, fintech-grade, no emojis.`,
-    input: `Current Expense State:\n${JSON.stringify(contextSnapshot, null, 2)}\n\nUser Message: ${userMessage}`,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: {
-        type: 'object',
-        properties: {
-          reply: { type: 'string' },
-          actions: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                type: {
-                  type: 'string',
-                  enum: [
-                    'add_participants',
-                    'remove_participant',
-                    'allocate_item',
-                    'allocate_remaining_equal',
-                    'set_payment',
-                    'pay_full_bill',
-                    'split_payment_equal',
-                    'set_charge_override',
-                    'update_receipt_field',
-                    'update_item_price',
-                    'undo_last',
-                    'show_settlement',
-                    'show_participant',
-                    'show_view',
-                    'load_demo',
-                    'new_expense',
-                    'clarify',
-                  ],
-                },
-                names: { type: 'array', items: { type: 'string' } },
-                include_me: { type: 'boolean' },
-                name: { type: 'string' },
-                item_query: { type: 'string' },
-                mode: { type: 'string', enum: ['equal', 'shares', 'quantity', 'exact'] },
-                participant_names: { type: 'array', items: { type: 'string' } },
-                all_participants: { type: 'boolean' },
-                exclude_names: { type: 'array', items: { type: 'string' } },
-                payments: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      name: { type: 'string' },
-                      amount: { type: 'number' },
-                      note: { type: 'string' },
-                    },
-                    required: ['name', 'amount'],
+      input: `Current Expense State:\n${JSON.stringify(contextSnapshot, null, 2)}\n\nUser Message: ${userMessage}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            reply: { type: 'string' },
+            actions: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  type: {
+                    type: 'string',
+                    enum: [
+                      'add_participants',
+                      'remove_participant',
+                      'allocate_item',
+                      'allocate_remaining_equal',
+                      'set_payment',
+                      'pay_full_bill',
+                      'split_payment_equal',
+                      'set_charge_override',
+                      'update_receipt_field',
+                      'update_item_price',
+                      'undo_last',
+                      'show_settlement',
+                      'show_participant',
+                      'show_view',
+                      'load_demo',
+                      'new_expense',
+                      'clarify',
+                    ],
                   },
+                  names: { type: 'array', items: { type: 'string' } },
+                  include_me: { type: 'boolean' },
+                  name: { type: 'string' },
+                  item_query: { type: 'string' },
+                  mode: { type: 'string', enum: ['equal', 'shares', 'quantity', 'exact'] },
+                  participant_names: { type: 'array', items: { type: 'string' } },
+                  all_participants: { type: 'boolean' },
+                  exclude_names: { type: 'array', items: { type: 'string' } },
+                  payments: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        name: { type: 'string' },
+                        amount: { type: 'number' },
+                        note: { type: 'string' },
+                      },
+                      required: ['name', 'amount'],
+                    },
+                  },
+                  replace_existing: { type: 'boolean' },
+                  charge_type: { type: 'string', enum: ['tax', 'service_charge', 'discount'] },
+                  field: { type: 'string', enum: ['tax', 'service_charge', 'discount', 'restaurant', 'subtotal', 'total'] },
+                  value: { type: 'string' },
+                  total_price: { type: 'number' },
+                  view: {
+                    type: 'string',
+                    enum: ['overview', 'receipt', 'participants', 'allocations', 'payments', 'settlement'],
+                  },
+                  question: { type: 'string' },
                 },
-                replace_existing: { type: 'boolean' },
-                charge_type: { type: 'string', enum: ['tax', 'service_charge', 'discount'] },
-                field: { type: 'string', enum: ['tax', 'service_charge', 'discount', 'restaurant', 'subtotal', 'total'] },
-                value: { type: 'string' },
-                total_price: { type: 'number' },
-                view: {
-                  type: 'string',
-                  enum: ['overview', 'receipt', 'participants', 'allocations', 'payments', 'settlement'],
-                },
-                question: { type: 'string' },
+                required: ['type'],
               },
-              required: ['type'],
             },
           },
+          required: ['reply', 'actions'],
         },
-        required: ['reply', 'actions'],
       },
-    },
-  });
+    });
 
-  const text = interaction.output_text?.trim();
-  if (!text) {
-    throw new Error('Gemini returned an empty interpretation response.');
-  }
+    const text = interaction.output_text?.trim();
+    if (!text) {
+      throw new Error('Gemini returned an empty interpretation response.');
+    }
 
-  let parsedRaw: unknown;
-  try {
-    parsedRaw = JSON.parse(text);
-  } catch {
-    throw new Error('Gemini returned invalid JSON for command interpretation.');
-  }
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(text);
+    } catch {
+      throw new Error('Gemini returned invalid JSON for command interpretation.');
+    }
 
-  // Coerce numeric string `value` for update_receipt_field when needed
-  if (parsedRaw && typeof parsedRaw === 'object' && 'actions' in parsedRaw && Array.isArray((parsedRaw as { actions: unknown[] }).actions)) {
-    for (const act of (parsedRaw as { actions: Array<Record<string, unknown>> }).actions) {
-      if (act?.type === 'update_receipt_field' && act.field !== 'restaurant' && typeof act.value === 'string') {
-        const num = Number(act.value.replace(/[^\d.-]/g, ''));
-        if (Number.isFinite(num)) act.value = num;
-      }
-      if (act?.type === 'set_payment' && act.replace_existing === undefined) {
-        act.replace_existing = false;
-      }
-      if (act?.type === 'allocate_item') {
-        if (!act.mode) act.mode = 'equal';
-        if (!Array.isArray(act.participant_names)) act.participant_names = [];
+    // Coerce numeric string `value` for update_receipt_field when needed
+    if (parsedRaw && typeof parsedRaw === 'object' && 'actions' in parsedRaw && Array.isArray((parsedRaw as { actions: unknown[] }).actions)) {
+      for (const act of (parsedRaw as { actions: Array<Record<string, unknown>> }).actions) {
+        if (act?.type === 'update_receipt_field' && act.field !== 'restaurant' && typeof act.value === 'string') {
+          const num = Number(act.value.replace(/[^\d.-]/g, ''));
+          if (Number.isFinite(num)) act.value = num;
+        }
+        if (act?.type === 'set_payment' && act.replace_existing === undefined) {
+          act.replace_existing = false;
+        }
+        if (act?.type === 'allocate_item') {
+          if (!act.mode) act.mode = 'equal';
+          if (!Array.isArray(act.participant_names)) act.participant_names = [];
+        }
       }
     }
-  }
 
-  const result = CommandResponseSchema.safeParse(parsedRaw);
-  if (!result.success) {
-    throw new Error('Could not validate Gemini command output against schema.');
-  }
+    const result = CommandResponseSchema.safeParse(parsedRaw);
+    if (!result.success) {
+      throw new Error('Could not validate Gemini command output against schema.');
+    }
 
-  return {
-    reply: result.data.reply,
-    actions: result.data.actions,
-    engine: 'gemini',
-  };
+    return {
+      reply: result.data.reply,
+      actions: result.data.actions,
+      engine: 'gemini',
+    };
+  } catch (err) {
+    // Graceful fallback: if Gemini is rate-limited, network-fails, or returns bad JSON,
+    // keep the chat fluid by falling back to the deterministic local parser.
+    return parseCommandLocally(userMessage, expense);
+  }
 }
 
 /**

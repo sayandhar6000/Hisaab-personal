@@ -86,6 +86,8 @@ function mapSpeechError(code: string): string {
 export interface UseSpeechRecognitionOptions {
   /** Called continuously while listening with combined text for the chat composer. */
   onTranscriptChange: (value: string, isInterim: boolean) => void;
+  /** Called when listening ends with a final settled transcript. */
+  onFinalTranscript?: (value: string) => void;
   /** Returns the current composer text when recording starts so speech appends cleanly. */
   getCurrentValue: () => string;
   lang?: string;
@@ -103,6 +105,7 @@ export interface UseSpeechRecognitionResult {
 
 export function useSpeechRecognition({
   onTranscriptChange,
+  onFinalTranscript,
   getCurrentValue,
   lang,
 }: UseSpeechRecognitionOptions): UseSpeechRecognitionResult {
@@ -226,6 +229,7 @@ export function useSpeechRecognition({
       );
       if (finalTranscriptRef.current || interimRef.current) {
         onTranscriptChangeRef.current(settled, false);
+        onFinalTranscript?.(settled);
       }
       recognitionRef.current = null;
       stoppingRef.current = false;

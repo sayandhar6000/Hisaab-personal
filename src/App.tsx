@@ -90,6 +90,11 @@ export default function App() {
         composerRef.current.style.height = `${Math.min(composerRef.current.scrollHeight, 112)}px`;
       }
     },
+    onFinalTranscript: (value) => {
+      if (value.trim() && !inFlightCommandRef.current) {
+        void sendCommand(value);
+      }
+    },
   });
 
   const pushToast = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
@@ -249,6 +254,21 @@ export default function App() {
     if (speech.isListening) {
       speech.stopListening();
     }
+
+    // Optimistic: add the user message to the chat immediately
+    const optimisticUserMsg = {
+      id: `msg_u_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      role: 'user' as const,
+      text: message,
+      timestamp: new Date().toISOString(),
+    };
+    const optimisticExpense: ExpenseState = {
+      ...expense,
+      messages: [...expense.messages, optimisticUserMsg],
+    };
+    setExpense(optimisticExpense);
+    setActiveView(optimisticExpense.focus);
+
     inFlightCommandRef.current = true;
     setIsSending(true);
     setInput('');
@@ -267,7 +287,28 @@ export default function App() {
       });
       const json = await res.json();
       if (!res.ok) {
-        throw new Error(json?.error || 'Could not process command.');
+        // Graceful: instead of an error toast, add an assistant message explaining
+        // what went wrong and keep the chat flowing.
+        const errorMsg = json?.error || 'Could not process command.';
+        const fallbackExpense: ExpenseState = {
+          ...expense,
+          messages: [
+            ...expense.messages,
+            optimisticUserMsg,
+            {
+              id: `msg_a_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              role: 'assistant',
+              text: `Sorry, I couldn't process that. ${errorMsg} You can try again, or say something like "Add Rahul and Priya" or "Who owes whom?".`,
+              timestamp: new Date().toISOString(),
+              focus: expense.focus,
+              engine: 'local-demo',
+              needs_clarification: false,
+            },
+          ],
+        };
+        setExpense(fallbackExpense);
+        setActiveView(fallbackExpense.focus);
+        return;
       }
       const data = json as CommandApiResponse;
       applyEnvelope(data, true);
@@ -275,7 +316,25 @@ export default function App() {
         setMobilePane('canvas');
       }
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Command failed.', 'error');
+      const errorMsg = err instanceof Error ? err.message : 'Command failed.';
+      const fallbackExpense: ExpenseState = {
+        ...expense,
+        messages: [
+          ...expense.messages,
+          optimisticUserMsg,
+          {
+            id: `msg_a_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+            role: 'assistant',
+            text: `Sorry, I couldn't process that. ${errorMsg} You can try again, or say something like "Add Rahul and Priya" or "Who owes whom?".`,
+            timestamp: new Date().toISOString(),
+            focus: expense.focus,
+            engine: 'local-demo',
+            needs_clarification: false,
+          },
+        ],
+      };
+      setExpense(fallbackExpense);
+      setActiveView(fallbackExpense.focus);
     } finally {
       inFlightCommandRef.current = false;
       setIsSending(false);
