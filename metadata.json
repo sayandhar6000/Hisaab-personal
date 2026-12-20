@@ -1,0 +1,6 @@
+{
+  "name": "HISAAB",
+  "description": "Just say it. We'll split it. An adaptive conversational expense-splitting workspace with receipt scanning, multi-payer tracking, exact decimal arithmetic, and optimized settlements.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
