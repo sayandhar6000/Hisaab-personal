@@ -7,6 +7,10 @@ const CURRENCY_SYMBOLS: Record<CurrencyCode, string> = {
   GBP: '£',
 };
 
+export function getCurrencySymbol(currency: CurrencyCode = 'INR'): string {
+  return CURRENCY_SYMBOLS[currency] ?? '₹';
+}
+
 export function formatMoney(amount: number, currency: CurrencyCode = 'INR'): string {
   const symbol = CURRENCY_SYMBOLS[currency] ?? '₹';
   const negative = amount < 0;

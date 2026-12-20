@@ -11,7 +11,15 @@ import type {
   HealthApiResponse,
 } from './src/shared/types.ts';
 import { createDemoExpense, createEmptyExpense } from './server/demo.ts';
-import { applyActions, calculateExpense, optimizeSettlement } from './server/engine.ts';
+import {
+  applyActions,
+  calculateExpense,
+  countUnallocatedItems,
+  optimizeSettlement,
+  pushUndo,
+  resolveAllocationFocus,
+  resolvePaymentFocus,
+} from './server/engine.ts';
 import {
   GEMINI_MODEL,
   interpretCommandWithGemini,
@@ -217,7 +225,7 @@ async function startServer() {
         ...current,
         title: receipt.restaurant,
         receipt,
-        focus: 'receipt',
+        focus: 'participants',
         allocations: [],
         payments: [],
         charge_overrides: [],
@@ -229,10 +237,10 @@ async function startServer() {
             role: 'assistant',
             text:
               receipt.uncertain_fields.length > 0
-                ? `Scanned ${receipt.restaurant} (${receipt.items.length} items). Please double-check the highlighted fields: ${receipt.uncertain_fields.join(', ')}.`
+                ? `Scanned ${receipt.restaurant} (${receipt.items.length} items). Some fields may need review (${receipt.uncertain_fields.join(', ')}). Who was at the table?`
                 : `Scanned ${receipt.restaurant} with ${receipt.items.length} items totaling ${receipt.currency} ${receipt.total}. Who was at the table?`,
             timestamp: new Date().toISOString(),
-            focus: 'receipt',
+            focus: 'participants',
             engine: 'gemini',
             action_summary: [`Extracted ${receipt.items.length} line items from ${receipt.restaurant}`],
           },
@@ -260,6 +268,7 @@ async function startServer() {
       ...current,
       title: updatedReceipt.restaurant,
       receipt: updatedReceipt,
+      undo_stack: current.receipt ? pushUndo(current) : current.undo_stack,
       focus: 'receipt',
       updated_at: new Date().toISOString(),
     };
@@ -347,12 +356,17 @@ async function startServer() {
     }
 
     const current = resolveExpense(parsed.data.expense_id, parsed.data.expense);
-    const next: ExpenseState = {
+    const prevUnallocated = countUnallocatedItems(current);
+    const draftNext: ExpenseState = {
       ...current,
       allocations: parsed.data.allocations,
       charge_overrides: parsed.data.charge_overrides ?? current.charge_overrides,
-      focus: 'allocations',
+      undo_stack: pushUndo(current),
       updated_at: new Date().toISOString(),
+    };
+    const next: ExpenseState = {
+      ...draftNext,
+      focus: resolveAllocationFocus(prevUnallocated, draftNext, false),
     };
 
     res.json(buildEnvelope(next, { engine: 'deterministic' }));
@@ -367,11 +381,15 @@ async function startServer() {
     }
 
     const current = resolveExpense(parsed.data.expense_id, parsed.data.expense);
-    const next: ExpenseState = {
+    const draftNext: ExpenseState = {
       ...current,
       payments: parsed.data.payments,
-      focus: 'payments',
+      undo_stack: pushUndo(current),
       updated_at: new Date().toISOString(),
+    };
+    const next: ExpenseState = {
+      ...draftNext,
+      focus: resolvePaymentFocus(draftNext),
     };
 
     res.json(buildEnvelope(next, { engine: 'deterministic' }));

@@ -10,11 +10,14 @@ import {
   ArrowUp,
   Check,
   Loader2,
+  Mic,
   Paperclip,
   Plus,
   RotateCcw,
   Sparkles,
+  Square,
   Upload,
+  X,
 } from 'lucide-react';
 import type {
   CalculationResult,
@@ -35,24 +38,22 @@ import { PaymentsView } from './components/PaymentsView.tsx';
 import { ReceiptView } from './components/ReceiptView.tsx';
 import { SettlementView } from './components/SettlementView.tsx';
 import { ToastStack, type ToastItem } from './components/Toast.tsx';
+import { useSpeechRecognition } from './hooks/useSpeechRecognition.ts';
 import { formatMoney, formatTime } from './lib/format.ts';
 
-const VIEW_TABS: Array<{ id: WorkspaceFocus; label: string }> = [
-  { id: 'overview', label: 'Overview' },
-  { id: 'receipt', label: 'Receipt' },
-  { id: 'participants', label: 'People' },
-  { id: 'allocations', label: 'Allocations' },
-  { id: 'payments', label: 'Payments' },
-  { id: 'settlement', label: 'Settlement' },
-];
+const VIEW_LABELS: Record<WorkspaceFocus, string> = {
+  overview: 'Overview',
+  receipt: 'Receipt',
+  participants: 'Participants',
+  allocations: 'Allocations',
+  payments: 'Payments',
+  settlement: 'Settlement',
+};
 
-const QUICK_COMMANDS = [
-  { label: 'Try a demo', kind: 'demo' as const },
-  { label: 'Upload a receipt', kind: 'upload' as const },
-  { label: 'Add participants', kind: 'prefill' as const, text: 'Add Rahul, Arjun, Priya and Neha.' },
-  { label: 'Split equally', kind: 'send' as const, text: 'Split the remaining items equally.' },
-  { label: 'Who owes whom?', kind: 'send' as const, text: 'Who owes whom?' },
-];
+interface ContextualChip {
+  label: string;
+  action: () => void;
+}
 
 const STORAGE_KEY = 'hisaab_session_v1';
 
@@ -75,6 +76,21 @@ export default function App() {
   const chatEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const dragDepthRef = useRef(0);
+  const inputRef = useRef('');
+  const inFlightCommandRef = useRef(false);
+
+  inputRef.current = input;
+
+  const speech = useSpeechRecognition({
+    getCurrentValue: () => inputRef.current,
+    onTranscriptChange: (value) => {
+      setInput(value);
+      if (composerRef.current) {
+        composerRef.current.style.height = 'auto';
+        composerRef.current.style.height = `${Math.min(composerRef.current.scrollHeight, 112)}px`;
+      }
+    },
+  });
 
   const pushToast = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
@@ -229,9 +245,16 @@ export default function App() {
 
   const sendCommand = async (rawText: string) => {
     const message = rawText.trim();
-    if (!message || !expense || isSending) return;
+    if (!message || !expense || isSending || inFlightCommandRef.current) return;
+    if (speech.isListening) {
+      speech.stopListening();
+    }
+    inFlightCommandRef.current = true;
     setIsSending(true);
     setInput('');
+    if (composerRef.current) {
+      composerRef.current.style.height = 'auto';
+    }
     try {
       const res = await fetch('/api/expense/command', {
         method: 'POST',
@@ -254,9 +277,12 @@ export default function App() {
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Command failed.', 'error');
     } finally {
+      inFlightCommandRef.current = false;
       setIsSending(false);
     }
   };
+
+  const onAddParticipants = (names: string) => sendCommand(`Add ${names}`);
 
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -332,7 +358,14 @@ export default function App() {
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json?.error || 'Failed to update allocations.');
-      applyEnvelope(json as ExpenseApiResponse, false);
+      const data = json as ExpenseApiResponse;
+      const focusChanged = data.expense.focus !== activeView;
+      applyEnvelope(data, true);
+      if (focusChanged && data.expense.focus === 'payments') {
+        pushToast('All items allocated — now add who paid.', 'info');
+      } else if (focusChanged && data.expense.focus === 'settlement') {
+        pushToast('Everything reconciled — settlement ready.', 'success');
+      }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Allocation failed.', 'error');
     } finally {
@@ -351,8 +384,13 @@ export default function App() {
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json?.error || 'Failed to save payments.');
-      applyEnvelope(json as ExpenseApiResponse, false);
-      pushToast('Payments updated.', 'success');
+      const data = json as ExpenseApiResponse;
+      applyEnvelope(data, true);
+      if (data.calculation.is_ready_to_settle) {
+        pushToast('Payments reconciled — settlement ready.', 'success');
+      } else {
+        pushToast('Payments updated.', 'success');
+      }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Payment update failed.', 'error');
     } finally {
@@ -400,11 +438,92 @@ export default function App() {
     ? 'Ready'
     : calculation?.is_ready_to_settle
       ? 'Ready to settle'
-      : calculation && calculation.unallocated_item_ids.length > 0
-        ? `${calculation.unallocated_item_ids.length} item(s) unassigned`
-        : calculation && !calculation.payments_reconciled
-          ? 'Payments need reconciliation'
-          : 'In progress';
+      : expense.participants.length === 0
+        ? 'Add participants'
+        : calculation && calculation.unallocated_item_ids.length > 0
+          ? `${calculation.unallocated_item_ids.length} item(s) unassigned`
+          : calculation && !calculation.payments_reconciled
+            ? 'Payments needed'
+            : 'In progress';
+
+  const contextualChips: ContextualChip[] = (() => {
+    if (!expense || !calculation) return [];
+    const chips: ContextualChip[] = [];
+
+    if (!hasReceipt) {
+      chips.push({ label: 'Try a demo', action: () => void handleLoadDemo() });
+      chips.push({ label: 'Upload a receipt', action: () => fileInputRef.current?.click() });
+      return chips;
+    }
+
+    if (expense.participants.length === 0) {
+      chips.push({
+        label: 'Add participants',
+        action: () => {
+          setInput('Add Rahul, Priya and Arjun.');
+          composerRef.current?.focus();
+        },
+      });
+      if (activeView !== 'receipt') {
+        chips.push({
+          label: 'Review receipt',
+          action: () => {
+            setActiveView('receipt');
+            setMobilePane('canvas');
+          },
+        });
+      }
+      return chips;
+    }
+
+    if (calculation.unallocated_item_ids.length > 0) {
+      chips.push({
+        label: 'Allocate remaining items',
+        action: () => void sendCommand('Split the remaining items equally.'),
+      });
+      if (activeView !== 'receipt' && expense.receipt && expense.receipt.uncertain_fields.length > 0) {
+        chips.push({
+          label: 'Verify receipt',
+          action: () => {
+            setActiveView('receipt');
+            setMobilePane('canvas');
+          },
+        });
+      }
+      return chips;
+    }
+
+    if (!calculation.payments_reconciled) {
+      if (activeView !== 'payments') {
+        chips.push({
+          label: 'Next: Who paid?',
+          action: () => {
+            setActiveView('payments');
+            setMobilePane('canvas');
+            composerRef.current?.focus();
+          },
+        });
+      } else {
+        chips.push({
+          label: 'Split payment equally',
+          action: () =>
+            void sendCommand(
+              `Split the payment equally between ${expense.participants.map((p) => p.name).join(' and ')}.`,
+            ),
+        });
+      }
+      return chips;
+    }
+
+    if (calculation.is_ready_to_settle && activeView !== 'settlement') {
+      chips.push({
+        label: 'View settlement',
+        action: () => void sendCommand('Who owes whom?'),
+      });
+    }
+
+    return chips;
+  })();
 
   return (
     <div
@@ -511,7 +630,7 @@ export default function App() {
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
-          {VIEW_TABS.find((t) => t.id === activeView)?.label ?? 'Workspace'}
+          {VIEW_LABELS[activeView] ?? 'Workspace'}
         </button>
       </div>
 
@@ -593,34 +712,73 @@ export default function App() {
             <div ref={chatEndRef} />
           </div>
 
-          {/* Suggested Quick Commands + Composer */}
-          <div className="border-t border-white/[0.07] bg-[#090c14] px-4 pb-4 pt-3 space-y-2.5">
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
-              {QUICK_COMMANDS.map((cmd) => (
-                <button
-                  key={cmd.label}
-                  type="button"
-                  disabled={isSending || isScanning}
-                  onClick={() => {
-                    if (cmd.kind === 'demo') void handleLoadDemo();
-                    else if (cmd.kind === 'upload') fileInputRef.current?.click();
-                    else if (cmd.kind === 'prefill') {
-                      setInput(cmd.text);
-                      composerRef.current?.focus();
-                    } else if (cmd.kind === 'send') {
-                      void sendCommand(cmd.text);
-                    }
-                  }}
-                  className="rounded-lg border border-white/[0.08] bg-[#101522] px-2.5 py-1.5 text-[11.5px] font-medium text-slate-300 hover:border-[#7c6cf6]/45 hover:text-white transition-colors whitespace-nowrap shrink-0 disabled:opacity-45"
+          {/* Contextual Suggestions + Voice Status + Primary Chat Composer */}
+          <div className="border-t border-white/[0.07] bg-[#090c14] px-4 pb-3.5 pt-3 space-y-2">
+            {contextualChips.length > 0 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
+                {contextualChips.map((chip) => (
+                  <button
+                    key={chip.label}
+                    type="button"
+                    disabled={isSending || isScanning}
+                    onClick={chip.action}
+                    className="rounded-lg border border-white/[0.08] bg-[#101522] px-2.5 py-1 text-[11.5px] font-medium text-slate-300 hover:border-[#7c6cf6]/50 hover:text-white transition-colors whitespace-nowrap shrink-0 disabled:opacity-45"
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <AnimatePresence initial={false}>
+              {speech.isListening && (
+                <motion.div
+                  initial={{ opacity: 0, y: 4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 4 }}
+                  transition={{ duration: 0.14 }}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-rose-500/25 bg-rose-500/[0.07] px-3 py-1.5 text-[11.5px] text-rose-200"
                 >
-                  {cmd.label}
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="h-2 w-2 rounded-full bg-rose-400 animate-pulse shrink-0" />
+                    <span className="truncate">
+                      {speech.interimText
+                        ? `Listening: "${speech.interimText}"`
+                        : 'Listening… speak naturally, then review before sending.'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={speech.stopListening}
+                    className="text-[11px] font-medium text-rose-200 hover:text-white shrink-0"
+                  >
+                    Stop
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {speech.error && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.07] px-3 py-1.5 text-[11.5px] text-amber-200">
+                <span>{speech.error}</span>
+                <button
+                  type="button"
+                  onClick={speech.clearError}
+                  className="text-amber-300/70 hover:text-amber-100 shrink-0"
+                  aria-label="Dismiss voice error"
+                >
+                  <X className="h-3.5 w-3.5" />
                 </button>
-              ))}
-            </div>
+              </div>
+            )}
 
             <form
               onSubmit={handleFormSubmit}
-              className="flex items-end gap-2 rounded-xl border border-white/[0.11] bg-[#0d121d] p-2 focus-within:border-[#7c6cf6]/70 transition-colors"
+              className={`flex items-end gap-1.5 rounded-xl border bg-[#0d121d] p-2 transition-colors ${
+                speech.isListening
+                  ? 'border-rose-400/60'
+                  : 'border-white/[0.11] focus-within:border-[#7c6cf6]/70'
+              }`}
             >
               <button
                 type="button"
@@ -637,16 +795,62 @@ export default function App() {
                 ref={composerRef}
                 rows={1}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  e.target.style.height = 'auto';
+                  e.target.style.height = `${Math.min(e.target.scrollHeight, 112)}px`;
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     void sendCommand(input);
                   }
                 }}
-                placeholder='Say it naturally… e.g. "Arjun paid ₹500"'
+                placeholder={
+                  speech.isListening
+                    ? 'Listening…'
+                    : 'Say it naturally… e.g. "Add Rahul and Priya"'
+                }
                 className="max-h-28 flex-1 resize-none bg-transparent py-2 text-sm text-[#eef1f7] placeholder:text-slate-500 focus:outline-none"
               />
+
+              <button
+                type="button"
+                disabled={!speech.isSupported || isSending || isScanning}
+                onClick={() => {
+                  if (speech.isListening) {
+                    speech.stopListening();
+                  } else {
+                    speech.startListening();
+                  }
+                }}
+                aria-label={
+                  !speech.isSupported
+                    ? 'Voice input unavailable in this browser'
+                    : speech.isListening
+                      ? 'Stop voice input'
+                      : 'Start voice input'
+                }
+                aria-pressed={speech.isListening}
+                title={
+                  !speech.isSupported
+                    ? 'Voice input is not supported in this browser'
+                    : speech.isListening
+                      ? 'Stop recording'
+                      : 'Speak your command'
+                }
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition-colors disabled:opacity-35 ${
+                  speech.isListening
+                    ? 'bg-rose-500/20 text-rose-300 ring-1 ring-rose-400/50 hover:bg-rose-500/30'
+                    : 'text-slate-400 hover:bg-white/[0.05] hover:text-slate-100'
+                }`}
+              >
+                {speech.isListening ? (
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                ) : (
+                  <Mic className="h-4 w-4" />
+                )}
+              </button>
 
               {canUndo && (
                 <button
@@ -670,6 +874,12 @@ export default function App() {
                 <ArrowUp className="h-4 w-4" />
               </button>
             </form>
+
+            {!speech.isSupported && (
+              <p className="px-1 text-[11px] text-slate-500">
+                Voice input isn&rsquo;t supported in this browser — type your commands above.
+              </p>
+            )}
           </div>
         </section>
 
@@ -679,50 +889,27 @@ export default function App() {
             mobilePane === 'canvas' ? 'flex' : 'hidden'
           } lg:flex flex-1 min-w-0 flex-col bg-[#07090f] overflow-hidden`}
         >
-          {/* Workspace Segmented View Toolbar */}
-          <div className="flex items-center justify-between gap-4 border-b border-white/[0.07] bg-[#090c14]/60 px-6 py-2.5 shrink-0 overflow-x-auto">
-            <div className="flex items-center gap-1" role="tablist" aria-label="Workspace views">
-              {VIEW_TABS.map((tab) => {
-                const active = activeView === tab.id;
-                const badgeCount =
-                  tab.id === 'participants'
-                    ? expense?.participants.length
-                    : tab.id === 'allocations'
-                      ? calculation?.unallocated_item_ids.length
-                      : tab.id === 'settlement'
-                        ? settlement?.transfer_count
-                        : undefined;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setActiveView(tab.id)}
-                    className={`relative rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                      active
-                        ? 'bg-[#171e2f] text-white'
-                        : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.03]'
-                    }`}
-                  >
-                    <span>{tab.label}</span>
-                    {badgeCount !== undefined && badgeCount > 0 && tab.id === 'allocations' && (
-                      <span className="ml-1.5 font-numeric text-[10px] text-amber-400">
-                        {badgeCount}
-                      </span>
-                    )}
-                    {badgeCount !== undefined && badgeCount > 0 && tab.id !== 'allocations' && (
-                      <span className="ml-1.5 font-numeric text-[10px] text-slate-500">
-                        {badgeCount}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
+          {/* Minimal Context Status Header (replaces persistent VIEW_TABS toolbar) */}
+          {hasReceipt && calculation && (
+            <div className="flex items-center justify-between gap-4 border-b border-white/[0.06] bg-[#090c14]/50 px-6 py-2.5 lg:px-8 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="h-1.5 w-1.5 rounded-full bg-[#7c6cf6] shrink-0" aria-hidden="true" />
+                <span className="text-xs font-medium text-slate-300 truncate">
+                  {VIEW_LABELS[activeView]}
+                </span>
+                {expense && expense.participants.length > 0 && activeView === 'participants' && (
+                  <span className="font-numeric text-[11px] text-slate-500">
+                    {expense.participants.length}
+                  </span>
+                )}
+                {activeView === 'allocations' && calculation.unallocated_item_ids.length > 0 && (
+                  <span className="font-numeric text-[11px] text-amber-400">
+                    {calculation.unallocated_item_ids.length} left
+                  </span>
+                )}
+              </div>
 
-            {hasReceipt && calculation && (
-              <div className="hidden xl:flex items-center gap-3 text-xs text-slate-400 whitespace-nowrap shrink-0">
+              <div className="flex items-center gap-3 text-xs text-slate-400 whitespace-nowrap shrink-0">
                 <span>
                   Paid{' '}
                   <strong className="font-numeric font-medium text-slate-200">
@@ -737,8 +924,8 @@ export default function App() {
                   </strong>
                 </span>
               </div>
-            )}
-          </div>
+            </div>
+          )}
 
           {/* Dynamic Contextual Canvas Content */}
           <div className="flex-1 overflow-y-auto px-6 py-7 lg:px-8">
@@ -778,11 +965,14 @@ export default function App() {
                     <ParticipantsView
                       participants={expense.participants}
                       calculation={calculation}
-                      onAddParticipants={(names) => sendCommand(`Add ${names}`)}
+                      onAddParticipants={onAddParticipants}
                       onRemoveParticipant={(name) => sendCommand(`Remove ${name}`)}
-                      onInspectParticipant={(id) => {
-                        setHighlightedId(id);
-                        setActiveView('allocations');
+                      onInspectParticipant={(name) => {
+                        void sendCommand(`Show ${name}'s expenses.`);
+                      }}
+                      onFocusComposer={() => {
+                        setMobilePane('chat');
+                        setTimeout(() => composerRef.current?.focus(), 60);
                       }}
                       isBusy={isSending}
                     />
@@ -810,8 +1000,11 @@ export default function App() {
                       onSavePayments={handleSavePayments}
                       onSplitPaymentEqually={() =>
                         sendCommand(
-                          `Split the payment between ${expense.participants.map((p) => p.name).join(' and ')}`,
+                          `Split the payment equally between ${expense.participants.map((p) => p.name).join(' and ')}.`,
                         )
+                      }
+                      onFullBillPaidBy={(name) =>
+                        sendCommand(`Only ${name} paid the entire bill.`)
                       }
                       isBusy={isSending}
                     />

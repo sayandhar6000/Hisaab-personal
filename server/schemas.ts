@@ -186,7 +186,7 @@ export const StructuredActionSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('update_receipt_field'),
-    field: z.enum(['tax', 'service_charge', 'discount', 'restaurant']),
+    field: z.enum(['tax', 'service_charge', 'discount', 'restaurant', 'subtotal', 'total']),
     value: z.union([z.number().finite().min(0).max(10_000_000), z.string().min(1).max(160)]),
   }),
   z.object({

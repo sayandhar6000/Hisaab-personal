@@ -207,7 +207,7 @@ export type StructuredCommandAction =
     }
   | {
       type: 'update_receipt_field';
-      field: 'tax' | 'service_charge' | 'discount' | 'restaurant';
+      field: 'tax' | 'service_charge' | 'discount' | 'restaurant' | 'subtotal' | 'total';
       value: number | string;
     }
   | {

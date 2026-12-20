@@ -269,7 +269,8 @@ Rules:
 7. For "Actually Arjun paid 900" set replace_existing: false (updates Arjun's payment entry). Only set replace_existing: true if user explicitly says "only X paid" or "reset payments".
 8. For "Who owes whom?" or "settle" use show_settlement. For "Show Priya's expenses" use show_participant.
 9. For "Priya paid the service charge" use set_charge_override with charge_type: "service_charge".
-10. Keep reply crisp (1-2 short sentences), calm, fintech-grade, no emojis.`,
+10. For receipt corrections like "Actually tax is 90", "Service charge is 50", "Remove the discount" (value: 0), "Subtotal is 1500", "Total is 1650", or "Change restaurant name to Cafe Central", use update_receipt_field. For item price changes like "Burger is 350", use update_item_price.
+11. Keep reply crisp (1-2 short sentences), calm, fintech-grade, no emojis.`,
     input: `Current Expense State:\n${JSON.stringify(contextSnapshot, null, 2)}\n\nUser Message: ${userMessage}`,
     response_format: {
       type: 'text',
@@ -327,7 +328,7 @@ Rules:
                 },
                 replace_existing: { type: 'boolean' },
                 charge_type: { type: 'string', enum: ['tax', 'service_charge', 'discount'] },
-                field: { type: 'string', enum: ['tax', 'service_charge', 'discount', 'restaurant'] },
+                field: { type: 'string', enum: ['tax', 'service_charge', 'discount', 'restaurant', 'subtotal', 'total'] },
                 value: { type: 'string' },
                 total_price: { type: 'number' },
                 view: {
@@ -439,6 +440,21 @@ export function parseCommandLocally(
     };
   }
 
+  // Receipt correction: Remove discount / service charge / tax (check before participant removal)
+  const removeChargeMatch = text.match(
+    /\b(?:remove|clear|delete|zero(?:\s+out)?|no)\s+(?:the\s+)?(tax|service\s+charge|discount)\b/i,
+  );
+  if (removeChargeMatch) {
+    const rawField = removeChargeMatch[1].toLowerCase().replace(/\s+/g, '_');
+    const field =
+      rawField === 'service_charge' ? 'service_charge' : rawField === 'discount' ? 'discount' : 'tax';
+    return {
+      engine: 'local-demo',
+      reply: `Removed the ${field.replace('_', ' ')} and recalculated the bill total.`,
+      actions: [{ type: 'update_receipt_field', field, value: 0 }],
+    };
+  }
+
   // Remove participant
   const removeMatch = text.match(/\bremove\s+([a-zA-Z]+)/i);
   if (removeMatch) {
@@ -449,15 +465,25 @@ export function parseCommandLocally(
     };
   }
 
-  // Add participants
-  const addMatch = text.match(/\badd\s+(?:one more person named\s+)?([a-zA-Z,\s&]+?)(?:\.|$)/i);
+  // Add participants (strip trailing clauses like ", and I will split the bill with them")
+  const addMatch = text.match(/\badd\s+(?:one more person named\s+)?([^.!?]+)/i);
   if (addMatch && !lower.includes('paid')) {
-    const rawNames = addMatch[1]
+    const rawClause = addMatch[1]
+      .replace(/,?\s*and\s+(?:i|we)\s+(?:will|want\s+to|'ll)\s+.+$/i, '')
+      .replace(/\s+(?:to|into)\s+(?:the\s+)?(?:group|bill|expense|split).*$/i, '')
+      .trim();
+    const mentionsMeOutsideClause = /\b(i|me|myself)\b/i.test(addMatch[1]);
+    const rawNames = rawClause
       .replace(/\band\b/gi, ',')
       .split(',')
       .map((s) => s.trim())
-      .filter((s) => s.length > 0 && !['i', 'me', 'myself'].includes(s.toLowerCase()));
-    const include_me = /\b(i|me|myself)\b/i.test(addMatch[1]);
+      .filter(
+        (s) =>
+          s.length > 0 &&
+          /^[a-zA-Z]+(?:\s+[a-zA-Z]+)?$/.test(s) &&
+          !['i', 'me', 'myself', 'you', 'them', 'us'].includes(s.toLowerCase()),
+      );
+    const include_me = mentionsMeOutsideClause;
     if (rawNames.length > 0 || include_me) {
       return {
         engine: 'local-demo',
@@ -481,6 +507,69 @@ export function parseCommandLocally(
     };
   }
 
+  // Receipt correction: Change restaurant name
+  const restaurantMatch = text.match(
+    /\b(?:change|rename|set|update)\s+(?:the\s+)?restaurant(?:\s+name)?\s+(?:to|as)\s+([^.!?]+)/i,
+  );
+  if (restaurantMatch) {
+    const restaurantName = restaurantMatch[1].trim();
+    if (restaurantName) {
+      return {
+        engine: 'local-demo',
+        reply: `Updated the restaurant name to ${restaurantName}.`,
+        actions: [{ type: 'update_receipt_field', field: 'restaurant', value: restaurantName }],
+      };
+    }
+  }
+
+  // Receipt correction: tax / service charge / discount / subtotal / total
+  const receiptNumFieldMatch = text.match(
+    /\b(?:actually\s+)?(?:set\s+|change\s+|update\s+)?(?:the\s+)?(tax|service\s+charge|discount|subtotal|total)\s+(?:is|to|=|should\s+be)\s*(?:₹|rs\.?|inr|\$|€|£)?\s*([\d,]+(?:\.\d{1,2})?)/i,
+  );
+  if (receiptNumFieldMatch && !lower.includes('paid')) {
+    const rawField = receiptNumFieldMatch[1].toLowerCase().replace(/\s+/g, '_');
+    const field = (
+      ['tax', 'service_charge', 'discount', 'subtotal', 'total'].includes(rawField)
+        ? rawField
+        : 'tax'
+    ) as 'tax' | 'service_charge' | 'discount' | 'subtotal' | 'total';
+    const val = Number(receiptNumFieldMatch[2].replace(/,/g, ''));
+    if (Number.isFinite(val) && val >= 0) {
+      return {
+        engine: 'local-demo',
+        reply: `Updated ${field.replace('_', ' ')} to ${formatMinorINR(toMinorUnits(val))}.`,
+        actions: [{ type: 'update_receipt_field', field, value: val }],
+      };
+    }
+  }
+
+  // Receipt correction: item price e.g. "Burger is 350." or "Actually coffee costs 250"
+  if (expense.receipt && expense.receipt.items.length > 0 && !lower.includes('paid')) {
+    const itemPriceMatch = text.match(
+      /^(?:actually\s+|change\s+|set\s+|update\s+)?(?:the\s+)?([a-zA-Z][a-zA-Z\s()/-]{1,40}?)\s+(?:is|costs?|price\s+is|to|=)\s*(?:₹|rs\.?|inr|\$|€|£)?\s*([\d,]+(?:\.\d{1,2})?)(?:\.|$)/i,
+    );
+    if (itemPriceMatch) {
+      const candidateQuery = itemPriceMatch[1].trim().toLowerCase();
+      const matched = expense.receipt.items.find((item) => {
+        const iLower = item.name.toLowerCase();
+        const firstWord = iLower.split(/[\s(]+/)[0];
+        return (
+          iLower === candidateQuery ||
+          iLower.includes(candidateQuery) ||
+          (firstWord.length >= 3 && candidateQuery.includes(firstWord))
+        );
+      });
+      const price = Number(itemPriceMatch[2].replace(/,/g, ''));
+      if (matched && Number.isFinite(price) && price >= 0) {
+        return {
+          engine: 'local-demo',
+          reply: `Updated ${matched.name} to ${formatMinorINR(toMinorUnits(price))} and recalculated the total.`,
+          actions: [{ type: 'update_item_price', item_query: matched.name, total_price: price }],
+        };
+      }
+    }
+  }
+
   // Full bill paid
   const fullPaidMatch = text.match(/([a-zA-Z]+)\s+paid\s+(?:the\s+)?(?:whole|full|entire)\s+bill/i);
   if (fullPaidMatch) {
@@ -491,8 +580,8 @@ export function parseCommandLocally(
     };
   }
 
-  // Split payment between X and Y
-  const splitPayMatch = text.match(/split\s+(?:the\s+)?payment\s+(?:between|among)\s+([a-zA-Z,\s]+)/i);
+  // Split payment (equally) between X and Y
+  const splitPayMatch = text.match(/split\s+(?:the\s+)?payment\s+(?:equally\s+)?(?:between|among)\s+([a-zA-Z,\s&]+?)(?:\.|$)/i);
   if (splitPayMatch) {
     const names = splitPayMatch[1]
       .replace(/\band\b/gi, ',')

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDemoExpense, createEmptyExpense } from './demo.ts';
 import { applyActions, calculateExpense, optimizeSettlement } from './engine.ts';
+import { parseCommandLocally } from './gemini.ts';
 
 test('1. Demo scenario exact verification (Cafe Central ₹1650)', () => {
   const demo = createDemoExpense();
@@ -312,4 +313,166 @@ test('12. Duplicate participant names prevented by action engine', () => {
     { type: 'add_participants', names: ['Rahul', 'rahul', 'Priya'] },
   ]);
   assert.equal(res.expense.participants.length, 2);
+});
+
+test('13. Scenario A & D – Automatic focus progression from participants -> allocations -> payments -> settlement', () => {
+  let exp = createEmptyExpense();
+  exp.receipt = {
+    restaurant: 'Cafe Central',
+    items: [
+      { id: 'i1', name: 'Pizza', quantity: 1, unit_price: 600, total_price: 600 },
+      { id: 'i2', name: 'Burger', quantity: 1, unit_price: 300, total_price: 300 },
+    ],
+    subtotal: 900,
+    tax: 100,
+    service_charge: 0,
+    discount: 0,
+    total: 1000,
+    currency: 'INR',
+    uncertain_fields: [],
+    source: 'manual',
+  };
+  exp.focus = 'participants';
+
+  // Adding participants with receipt loaded -> focuses allocations
+  const step1 = applyActions(exp, [
+    { type: 'add_participants', names: ['Rahul', 'Priya', 'Arjun'] },
+  ]);
+  assert.equal(step1.focus, 'allocations');
+  assert.equal(step1.expense.participants.length, 3);
+  exp = step1.expense;
+
+  // Allocating first item leaves 1 unallocated -> stays on allocations
+  const step2 = applyActions(exp, [
+    {
+      type: 'allocate_item',
+      item_query: 'Pizza',
+      mode: 'equal',
+      participant_names: [],
+      all_participants: true,
+    },
+  ]);
+  assert.equal(step2.focus, 'allocations');
+  exp = step2.expense;
+
+  // Allocating last item -> automatically focuses payments
+  const step3 = applyActions(exp, [
+    {
+      type: 'allocate_item',
+      item_query: 'Burger',
+      mode: 'equal',
+      participant_names: ['Rahul', 'Arjun'],
+    },
+  ]);
+  assert.equal(step3.focus, 'payments');
+  exp = step3.expense;
+
+  // Partial payment (not reconciled) -> stays on payments
+  const step4 = applyActions(exp, [
+    {
+      type: 'set_payment',
+      payments: [{ name: 'Arjun', amount: 400 }],
+      replace_existing: false,
+    },
+  ]);
+  assert.equal(step4.focus, 'payments');
+  exp = step4.expense;
+
+  // Remaining payment reconciles -> automatically focuses settlement
+  const step5 = applyActions(exp, [
+    {
+      type: 'set_payment',
+      payments: [{ name: 'Rahul', amount: 600 }],
+      replace_existing: false,
+    },
+  ]);
+  assert.equal(step5.focus, 'settlement');
+  const calc = calculateExpense(step5.expense);
+  assert.equal(calc.is_ready_to_settle, true);
+  const settlement = optimizeSettlement(calc);
+  assert.equal(settlement.all_settled, true);
+});
+
+test('14. Scenario B – Conversational payment commands parsed locally', () => {
+  const demo = createDemoExpense();
+
+  const p1 = parseCommandLocally('Arjun paid 900.', demo);
+  assert.equal(p1.actions[0].type, 'set_payment');
+  const r1 = applyActions(demo, p1.actions);
+  assert.equal(r1.expense.payments.find((p) => p.participant_id === 'p_arjun')?.amount, 900);
+  assert.equal(r1.focus, 'payments'); // Overpaid -> stays on payments
+
+  const p2 = parseCommandLocally('Actually Priya paid 500.', demo);
+  assert.equal(p2.actions[0].type, 'set_payment');
+
+  const p3 = parseCommandLocally('Split the payment equally between Rahul and Arjun.', demo);
+  assert.equal(p3.actions[0].type, 'split_payment_equal');
+  const r3 = applyActions(demo, p3.actions);
+  assert.equal(r3.focus, 'settlement'); // Reconciled!
+  assert.equal(r3.expense.payments.reduce((acc, p) => acc + p.amount, 0), 1650);
+
+  const p4 = parseCommandLocally('Only Neha paid the entire bill.', demo);
+  assert.equal(p4.actions[0].type, 'pay_full_bill');
+  const r4 = applyActions(demo, p4.actions);
+  assert.equal(r4.expense.payments.length, 1);
+  assert.equal(r4.expense.payments[0].participant_id, 'p_neha');
+  assert.equal(r4.expense.payments[0].amount, 1650);
+  assert.equal(r4.focus, 'settlement');
+});
+
+test('15. Scenario C – Conversational receipt corrections recalculate total deterministically', () => {
+  const demo = createDemoExpense();
+
+  const taxCmd = parseCommandLocally('Actually tax is 90.', demo);
+  assert.equal(taxCmd.actions[0].type, 'update_receipt_field');
+  const afterTax = applyActions(demo, taxCmd.actions);
+  assert.equal(afterTax.expense.receipt?.tax, 90);
+  assert.equal(afterTax.expense.receipt?.total, 1590);
+  assert.equal(afterTax.focus, 'receipt');
+
+  const burgerCmd = parseCommandLocally('Burger is 350.', afterTax.expense);
+  assert.equal(burgerCmd.actions[0].type, 'update_item_price');
+  const afterBurger = applyActions(afterTax.expense, burgerCmd.actions);
+  assert.equal(afterBurger.expense.receipt?.items.find((i) => i.id === 'item_burger')?.total_price, 350);
+  assert.equal(afterBurger.expense.receipt?.subtotal, 1550);
+  assert.equal(afterBurger.expense.receipt?.total, 1640);
+
+  const svcCmd = parseCommandLocally('Service charge is 50.', afterBurger.expense);
+  assert.equal(svcCmd.actions[0].type, 'update_receipt_field');
+  const afterSvc = applyActions(afterBurger.expense, svcCmd.actions);
+  assert.equal(afterSvc.expense.receipt?.service_charge, 50);
+  assert.equal(afterSvc.expense.receipt?.total, 1690);
+
+  const renameCmd = parseCommandLocally('Change restaurant name to Bistro Nine.', afterSvc.expense);
+  assert.equal(renameCmd.actions[0].type, 'update_receipt_field');
+  const afterRename = applyActions(afterSvc.expense, renameCmd.actions);
+  assert.equal(afterRename.expense.receipt?.restaurant, 'Bistro Nine');
+  assert.equal(afterRename.expense.title, 'Bistro Nine');
+
+  // Remove discount
+  afterRename.expense.receipt!.discount = 100;
+  afterRename.expense.receipt!.total = 1590;
+  const rmDiscCmd = parseCommandLocally('Remove the discount.', afterRename.expense);
+  assert.equal(rmDiscCmd.actions[0].type, 'update_receipt_field');
+  const afterRmDisc = applyActions(afterRename.expense, rmDiscCmd.actions);
+  assert.equal(afterRmDisc.expense.receipt?.discount, 0);
+  assert.equal(afterRmDisc.expense.receipt?.total, 1690);
+});
+
+test('16. Voice-style natural participant command strips trailing clause cleanly', () => {
+  const exp = createEmptyExpense();
+  const cmd = parseCommandLocally('Add Rahul and Priya, and I will split the bill with them.', exp);
+  assert.equal(cmd.actions[0].type, 'add_participants');
+  const res = applyActions(exp, cmd.actions);
+  assert.deepEqual(
+    res.expense.participants.map((p) => p.name),
+    ['Rahul', 'Priya', 'You'],
+  );
+
+  const cmd2 = parseCommandLocally('Add Arjun, Neha and me.', createEmptyExpense());
+  const res2 = applyActions(createEmptyExpense(), cmd2.actions);
+  assert.deepEqual(
+    res2.expense.participants.map((p) => p.name),
+    ['Arjun', 'Neha', 'You'],
+  );
 });

@@ -506,6 +506,41 @@ export interface ActionApplyResult {
   clarification_question?: string;
 }
 
+export function countUnallocatedItems(state: ExpenseState): number {
+  if (!state.receipt || state.receipt.items.length === 0) return 0;
+  const validIds = new Set(state.participants.map((p) => p.id));
+  let unallocated = 0;
+  for (const item of state.receipt.items) {
+    const alloc = state.allocations.find((a) => a.item_id === item.id);
+    const hasValid = alloc?.participant_ids.some((id) => validIds.has(id)) ?? false;
+    if (!hasValid) unallocated += 1;
+  }
+  return unallocated;
+}
+
+export function resolvePaymentFocus(state: ExpenseState): WorkspaceFocus {
+  const calc = calculateExpense(state);
+  return calc.is_ready_to_settle ? 'settlement' : 'payments';
+}
+
+export function resolveAllocationFocus(
+  prevUnallocated: number,
+  state: ExpenseState,
+  preferAdvance = false,
+): WorkspaceFocus {
+  if (!state.receipt || state.receipt.items.length === 0 || state.participants.length === 0) {
+    return 'allocations';
+  }
+  const nextUnallocated = countUnallocatedItems(state);
+  if (nextUnallocated === 0 && (prevUnallocated > 0 || preferAdvance)) {
+    const calc = calculateExpense(state);
+    return calc.is_ready_to_settle ? 'settlement' : 'payments';
+  }
+  return 'allocations';
+}
+
+export { pushUndo };
+
 /**
  * Pure immutable state transition engine. Applies validated structured actions
  * without ever trusting AI-computed dollar/rupee totals.
@@ -618,7 +653,7 @@ export function applyActions(
         }
         if (added.length > 0) {
           summary.push(`Added ${added.join(', ')}`);
-          focus = 'participants';
+          focus = state.receipt && state.receipt.items.length > 0 ? 'allocations' : 'participants';
         } else {
           summary.push('No new participants added (names already exist)');
         }
@@ -753,6 +788,7 @@ export function applyActions(
           exact_amounts: exactById,
         };
 
+        const prevUnallocated = countUnallocatedItems(state);
         const idx = state.allocations.findIndex((a) => a.item_id === item.id);
         if (idx >= 0) {
           state.allocations[idx] = newAlloc;
@@ -764,7 +800,7 @@ export function applyActions(
           .map((id) => state.participants.find((p) => p.id === id)?.name ?? id)
           .join(', ');
         summary.push(`${item.name} → ${names} (${action.mode})`);
-        focus = 'allocations';
+        focus = resolveAllocationFocus(prevUnallocated, state, false);
         break;
       }
 
@@ -802,6 +838,7 @@ export function applyActions(
           break;
         }
 
+        const prevUnallocated = countUnallocatedItems(state);
         ensureUndoSaved();
         const allocatedIds = new Set(
           state.allocations.filter((a) => a.participant_ids.length > 0).map((a) => a.item_id),
@@ -823,7 +860,7 @@ export function applyActions(
             ? `Split ${remaining.length} remaining item(s) equally`
             : `Split all ${targets.length} item(s) equally`,
         );
-        focus = 'allocations';
+        focus = resolveAllocationFocus(prevUnallocated, state, true);
         break;
       }
 
@@ -861,7 +898,7 @@ export function applyActions(
         }
         if (recorded.length > 0) {
           summary.push(`Updated payments: ${recorded.join(', ')}`);
-          focus = 'payments';
+          focus = resolvePaymentFocus(state);
         }
         break;
       }
@@ -888,7 +925,7 @@ export function applyActions(
           },
         ];
         summary.push(`${p.name} paid the full bill (${formatMinorINR(toMinorUnits(state.receipt.total))})`);
-        focus = 'payments';
+        focus = resolvePaymentFocus(state);
         break;
       }
 
@@ -927,7 +964,7 @@ export function applyActions(
             .map((id) => state.participants.find((p) => p.id === id)?.name)
             .join(', ')}`,
         );
-        focus = 'payments';
+        focus = resolvePaymentFocus(state);
         break;
       }
 
@@ -971,19 +1008,37 @@ export function applyActions(
         if (action.field === 'restaurant' && typeof action.value === 'string') {
           state.receipt.restaurant = action.value.trim();
           state.title = state.receipt.restaurant;
+          state.receipt.uncertain_fields = state.receipt.uncertain_fields.filter(
+            (f) => f !== 'restaurant',
+          );
           summary.push(`Renamed restaurant to ${state.receipt.restaurant}`);
         } else if (typeof action.value === 'number' && action.field !== 'restaurant') {
           state.receipt[action.field] = action.value;
-          const itemsMinor = sumMinor(state.receipt.items.map((i) => toMinorUnits(i.total_price)));
-          const totalMinor =
-            itemsMinor +
-            toMinorUnits(state.receipt.tax) +
-            toMinorUnits(state.receipt.service_charge) -
-            toMinorUnits(state.receipt.discount);
-          state.receipt.total = fromMinorUnits(totalMinor);
-          summary.push(
-            `Updated ${action.field.replace('_', ' ')} to ${formatMinorINR(toMinorUnits(action.value))}`,
+          state.receipt.uncertain_fields = state.receipt.uncertain_fields.filter(
+            (f) => f !== action.field,
           );
+          if (action.field === 'total') {
+            state.receipt.total = action.value;
+            summary.push(
+              `Updated total to ${formatMinorINR(toMinorUnits(action.value))}`,
+            );
+          } else {
+            const itemsMinor = sumMinor(state.receipt.items.map((i) => toMinorUnits(i.total_price)));
+            const baseMinor =
+              action.field === 'subtotal' ? toMinorUnits(action.value) : itemsMinor;
+            const totalMinor =
+              baseMinor +
+              toMinorUnits(state.receipt.tax) +
+              toMinorUnits(state.receipt.service_charge) -
+              toMinorUnits(state.receipt.discount);
+            state.receipt.total = fromMinorUnits(totalMinor > 0n ? totalMinor : 0n);
+            state.receipt.uncertain_fields = state.receipt.uncertain_fields.filter(
+              (f) => f !== 'total',
+            );
+            summary.push(
+              `Updated ${action.field.replace('_', ' ')} to ${formatMinorINR(toMinorUnits(action.value))}`,
+            );
+          }
         }
         focus = 'receipt';
         break;
@@ -1003,14 +1058,18 @@ export function applyActions(
         }
         ensureUndoSaved();
         item.total_price = action.total_price;
+        item.uncertain = undefined;
         item.unit_price = item.quantity > 0 ? fromMinorUnits(toMinorUnits(action.total_price) / BigInt(Math.max(1, Math.round(item.quantity)))) : action.total_price;
         const itemsMinor = sumMinor(state.receipt.items.map((i) => toMinorUnits(i.total_price)));
         state.receipt.subtotal = fromMinorUnits(itemsMinor);
-        state.receipt.total = fromMinorUnits(
+        const totalMinor =
           itemsMinor +
-            toMinorUnits(state.receipt.tax) +
-            toMinorUnits(state.receipt.service_charge) -
-            toMinorUnits(state.receipt.discount),
+          toMinorUnits(state.receipt.tax) +
+          toMinorUnits(state.receipt.service_charge) -
+          toMinorUnits(state.receipt.discount);
+        state.receipt.total = fromMinorUnits(totalMinor > 0n ? totalMinor : 0n);
+        state.receipt.uncertain_fields = state.receipt.uncertain_fields.filter(
+          (f) => f !== 'subtotal' && f !== 'total',
         );
         summary.push(
           `Updated ${item.name} to ${formatMinorINR(toMinorUnits(action.total_price))}`,
